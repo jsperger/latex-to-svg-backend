@@ -224,7 +224,13 @@ a change to the preamble, to a file listed in
 installation.  A `.fmt' file dumped by
 another LaTeX binary (after a TeX toolchain upgrade, or with another TeX
 on the variable `exec-path') is detected and dumped again;
-`latex-to-svg-backend-flush-format' is the manual escape hatch."
+`latex-to-svg-backend-flush-format' is the manual escape hatch.
+
+A LuaTeX `latex-to-svg-backend-latex-program', such as `lualatex' or
+`dvilualatex', always compiles the full preamble: LuaTeX ignores the
+`%&' line, and a `.fmt' file dumped on top of `lualatex.fmt' loses the
+Lua state of the packages that set one up as they load (`shellesc',
+which `standalone' loads, among them)."
   :type 'boolean
   :safe #'booleanp
   :group 'latex-to-svg-backend-latex)
@@ -473,6 +479,16 @@ in TeX, the NAME of a `-progname=NAME' argument of PROGRAM."
                          (match-string 1 arg)))
                   (cdr command))
         (file-name-nondirectory (car (split-string (car command)))))))
+
+(defun latex-to-svg-backend--luatex-p (&optional program)
+  "Return non-nil when the TeX PROGRAM is LuaTeX.
+PROGRAM is as for `latex-to-svg-backend--tex-command'; it is LuaTeX
+when the name of its `.fmt' file (see
+`latex-to-svg-backend--latex-format-name') starts with \"lua\" or
+\"dvilua\", as `lualatex', `dvilualatex' and `luahbtex' do.  Its
+preamble is not precompiled (see `latex-to-svg-backend-precompile')."
+  (string-match-p "\\`\\(?:dvi\\)?lua"
+                  (latex-to-svg-backend--latex-format-name program)))
 
 (defun latex-to-svg-backend--format-key (preamble &optional program)
   "Return the cache key naming the precompiled `.fmt' file of PREAMBLE.
@@ -821,11 +837,13 @@ Returns (failed . LOG) when the dump failed, LOG being its log (see
 `latex-to-svg-backend--format-log-file'): the dump it runs, or an
 earlier one whose stamp is fresh.  The caller then compiles nothing (see
 `latex-to-svg-backend--format-failed').  Returns nil, so the caller
-uses a full compile, when precompilation is off or PROGRAM cannot be
-started.  When PROGRAM is not found, it returns nil and writes no
-stamp, so the compile reports the missing program and the dump runs
-once PROGRAM is installed."
-  (when latex-to-svg-backend-precompile
+uses a full compile, when precompilation is off, PROGRAM is LuaTeX (see
+`latex-to-svg-backend--luatex-p'), or PROGRAM cannot be started.  When
+PROGRAM is not found, it returns nil and writes no stamp, so the compile
+reports the missing program and the dump runs once PROGRAM is
+installed."
+  (when (and latex-to-svg-backend-precompile
+             (not (latex-to-svg-backend--luatex-p program)))
     (let* ((fkey (latex-to-svg-backend--format-key preamble program))
            (fmt (latex-to-svg-backend--format-file fkey))
            (latex-bin (latex-to-svg-backend--latex-binary program))

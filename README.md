@@ -448,6 +448,8 @@ When the dump fails, the backend warns, naming the dump's log, and compiles no e
 
 `M-x latex-to-svg-backend-flush-format` is the manual escape hatch. Set `latex-to-svg-backend-precompile` to `nil` to disable it entirely.
 
+With a LuaTeX `latex-to-svg-backend-latex-program` (`lualatex`, `dvilualatex`) the preamble is never precompiled, and each equation compiles the full preamble. LuaTeX ignores the `%&` line, and a `.fmt` file dumped on top of `lualatex.fmt` does not keep the Lua state that packages set up as they load: `shellesc`, which `standalone` loads, redefines `\write` through a Lua table that is gone when the `.fmt` file is loaded. Under TeX Live 2026 the dump itself also fails, in `lua-uni-stage-tables.lua`.
+
 The `%&`-loaded `.fmt` approach is borrowed from the work of Karthik Chikmagalur (karthink) and TEC (tecosaur) on fast Org math preview. It started as karthink's proof-of-concept [`org-preview`](https://github.com/karthink/org-preview) (now archived); the `.fmt`-based `org-latex-preview` it grew into lives in a [fork of Org mode](https://code.tecosaur.net/tec/org-mode.git) and is not part of upstream Org.
 
 Preview size is computed from the font size the front-end passes; see [Size and baseline](#size-and-baseline). Earlier versions measured it per-frame with `image-size`, which proved unreliable on some ports (returning wildly different pixel sizes for the same undisplayed SVG) and made preview sizes non-deterministic — that measurement was removed in 0.2.2.

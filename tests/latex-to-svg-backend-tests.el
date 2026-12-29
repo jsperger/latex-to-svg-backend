@@ -2550,6 +2550,46 @@ version is read yet; warnings are collected in `warnings'."
     (should-not (equal (latex-to-svg-backend--format-key "p" '("/a/texres"))
                        (latex-to-svg-backend--format-key "p" "/a/texres")))))
 
+(ert-deftest latex-to-svg-backend-luatex-is-recognized ()
+  ;; LuaTeX is known by the name of its `.fmt' file, as `-progname=' sets it.
+  (let ((latex-to-svg-backend-latex-program "latex"))
+    (should-not (latex-to-svg-backend--luatex-p))
+    (dolist (program '("latex" "pdflatex" "xelatex" "/a/texres"
+                       ("/a/texres" "-progname=pdflatex")))
+      (should-not (latex-to-svg-backend--luatex-p program)))
+    (dolist (program '("dvilualatex" "lualatex" "/b/luahbtex" "lualatex-dev"
+                       ("/b/luahbtex" "-progname=dvilualatex")))
+      (should (latex-to-svg-backend--luatex-p program))))
+  (let ((latex-to-svg-backend-latex-program "dvilualatex"))
+    (should (latex-to-svg-backend--luatex-p))))
+
+(ert-deftest latex-to-svg-backend-luatex-compiles-the-full-preamble ()
+  ;; LuaTeX ignores the `%&' line and cannot reload a dumped preamble, so
+  ;; with precompilation on nothing is dumped and the compile writes the
+  ;; whole preamble.
+  (latex-to-svg-backend-tests--with-fake-processes
+    (let* ((latex-to-svg-backend-latex-program "dvilualatex")
+           (latex-to-svg-backend-precompile t)
+           (doc "$x$")
+           (key (latex-to-svg-backend--cache-key doc))
+           (dumps 0))
+      (cl-letf (((symbol-function 'call-process)
+                 (lambda (&rest _) (cl-incf dumps) 0)))
+        (should-not (latex-to-svg-backend--ensure-format
+                     (latex-to-svg-backend--preamble)))
+        (puthash key (list (latex-to-svg-backend--waiter #'ignore))
+                 latex-to-svg-backend--pending)
+        (latex-to-svg-backend--compile key doc)
+        (should (= dumps 0))
+        (should (string-prefix-p
+                 (concat (latex-to-svg-backend--preamble) "\n")
+                 (latex-to-svg-backend-tests--tex-source
+                  (latex-to-svg-backend-tests--tex-file
+                   (car l2s-test-processes)))))
+        (should (equal (car (plist-get (aref (car l2s-test-processes) 3)
+                                       :command))
+                       "dvilualatex"))))))
+
 (ert-deftest latex-to-svg-backend-failure-warns-per-requesting-buffer ()
   ;; Two buffers wait on one compile: each is told, by name.  A killed one
   ;; is skipped, a quiet one is not told, and with no requesting buffer

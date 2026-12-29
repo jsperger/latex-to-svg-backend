@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- With a LuaTeX `latex-to-svg-backend-latex-program` (`lualatex`, `dvilualatex`), no equation was typeset while `latex-to-svg-backend-precompile` was on. Under TeX Live 2026 the dump of the preamble fails in `lua-uni-stage-tables.lua`, which stopped every compile; where the dump succeeds, LuaTeX ignores the `%&` line and loads its own `.fmt` file without the preamble, and a `.fmt` file dumped on top of `lualatex.fmt` loses the Lua state of packages such as `shellesc`. A LuaTeX program now compiles the full preamble and dumps nothing.
+
 ## [0.19.0] - 2026-11-06
 
 ### Changed
