@@ -43,12 +43,15 @@ Implement phase 1 only. Keep the batching prototype outside this change.
 3. Cancelling an undelivered claim must return the worker and its slot once;
    cancelling a delivered one must survive the old sentinel when the same
    key is requested again.
-4. A delayed timer after invalidation must never resurrect a worker.
-5. An error outside `body.tex` must never get the equation's coordinates.
+4. Invalidation must preserve active claim deadlines and prevent stale
+   timers and completions from recreating a pool.
+5. Only the generated body may supply equation coordinates. Its name
+   must neither shadow project files nor allow `TEXINPUTS` to replace it.
 6. An overdue worker must leave its request to a cold compile, count as no
    failure and not be claimed again before it is ready.
 7. A failed or cancelled formula must still be followed by one refill, and
    no requests must mean no refills.
+8. A failed diagnostic log write must preserve every live waiter.
 
 ## Files and verification
 
@@ -98,27 +101,38 @@ afterwards. Leave out files that do not exist yet.
 Extend `dev/latex-to-svg-backend-benchmark.el` and
 `.github/workflows/ci.yml`.
 
-- [ ] Add the integration file, and `-L dev`, to CI's byte-compile step. Add
+- [x] Add the integration file, and `-L dev`, to CI's byte-compile step. Add
   a step to the `render` job that runs it, and `texlive-luatex` to that
   job's apt packages (Debian needs it for `dvilualatex` and luaotfload). The
   Plex fixture skips in CI; the base fixture must run there.
-- [ ] Add `warm-probe-pipe` to the integration suite. Start one worker
+- [x] Add `warm-probe-font-setup`. Test success and a simulated timeout,
+  including cleanup and stopping before the marker probe on failure.
+  Implement `latex-to-svg-backend-benchmark-prepare-fonts ()` in the
+  benchmark. Run a separate cold `$x$` compile with the fixture's preamble
+  and shared font cache in private scratch space. Require exit zero and
+  readable DVI within 300 s. Kill a timed-out process, clean up with
+  `unwind-protect` and report setup failures separately.
+- [x] Run that helper once per toolchain and font setup before probing,
+  corpus tests or benchmarks, including when a selector runs alone.
+  Record setup time as `:font-setup-ms` outside all measured samples.
+  Leave backend caches and pools empty. Keep production unchanged.
+- [x] Add `warm-probe-pipe` to the integration suite. Start one worker
   with the literal spec template, the wait macro before the preamble. Require
-  a complete token within 30 s, a live blocked process and no completed DVI
-  before release. Write `$x$` with the backend marks and `\end{document}`,
+  a complete token within 30 s of spawn, a live blocked process and no
+  completed DVI before release. Write `$x$` with the backend marks and `\end{document}`,
   send one line and require exit 0, readable DVI and an SVG with paths. Test
   EOF without a body separately.
-- [ ] Add `warm-probe-babel`: the same with `\usepackage[ngerman]{babel}`,
+- [x] Add `warm-probe-babel`: the same with `\usepackage[ngerman]{babel}`,
   whose active `"` breaks a Lua chunk written after `\begin{document}`.
   Skip when babel-german is not installed. Add `texlive-lang-german` to the
   CI packages so it runs there.
-- [ ] Run the integration command below with selector `warm-probe`.
+- [x] Run the integration command below with selector `warm-probe`.
   Implement `latex-to-svg-backend-benchmark-warm-probe ()` to return a
-  plist with `:ready-ms`, `:rss-kib`, `:tex-ms` and `:svg-ms`. Use
-  `make-process`, a deadline and `accept-process-output`. Read RSS
+  plist with `:font-setup-ms`, `:ready-ms`, `:rss-kib`, `:tex-ms` and `:svg-ms`.
+  Use `make-process`, a deadline and `accept-process-output`. Read RSS
   for the waiting PID via `ps -o rss= -p PID` on macOS. Clean up with
   `unwind-protect`. Reuse production serialization once task 2 lands.
-- [ ] Rerun for the base and Plex preambles. Compare with the spec's
+- [x] Rerun for the base and Plex preambles. Compare with the spec's
   "Measurements" (0.4 s and 166 MiB, 1.4 s and about 510 MiB) and record
   versions, load, command and output mode there. Investigate a memory
   difference over a quarter before going on.
@@ -148,10 +162,14 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   after duplicate markers, complete preserved output and one timeout
   after 30 s without a marker. Check EOF, missing binary and failed writes.
   Assert that a claim before readiness writes nothing, and that the marker
-  then writes `body.tex` and sends the line, in that order.
+  then writes the generated body and sends the line, in that order.
+- [ ] Add `warm-protocol-paths`. Generate a fresh 16-digit hexadecimal ID
+  per worker. Assert distinct names across two workers, the exact argv
+  path `./l2s-worker-ID.tex`, `\input{./l2s-body-ID.tex}` in the main
+  file, `L2S-READY-ID` as the marker and an unchanged SVG key.
 - [ ] Define `--warm-worker` as a struct with pool generation, state,
-  owner, process, directory, buffer, token, scan position, deadlines,
-  timers and event handler. Implement `--warm-start (worker context)`,
+  owner, process, directory, both relative paths, buffer, token, scan
+  position, deadlines, timers and event handler. Implement `--warm-start (worker context)`,
   `--warm-filter (process chunk)`, `--warm-sentinel (process event)` and
   idempotent `--warm-retire (worker reason)`, which stores REASON before
   `delete-process`. Use one sentinel throughout. Retire all workers from
@@ -233,7 +251,9 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   with a 4 s warm-up still gives its worker to a request, and that an
   overdue one is refused until ready.
 - [ ] Add `--warm-reset (&optional preamble)` to both format commands.
-  Invalidate generations before process deletion. Trim on option changes.
+  Invalidate generations before process deletion. Cancel speculative
+  timers and retire unclaimed workers. Preserve the original absolute
+  startup and claim deadlines of active requests. Trim on option changes.
   Test caps 1 and 2 across three pools, all warming, target greater than
   cap, a returned worker at the cap, lowering either count to zero, expired
   TTL before its timer runs, stale retry and refill events after flush.
@@ -278,10 +298,34 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   slot of its own or retires it. Assert no failure or retry, three times in
   a row, and that both waiters are kept.
 - [ ] Cancel before readiness: assert that the worker is back in its pool
-  with its slot, that no `body.tex` exists, and that a new request claims
+  with its slot, that no generated body exists, and that a new request claims
   the same process. Repeat ten times and assert one TeX process in all.
   Reset the pool, make its inputs stale or lower a limit first, and assert
   that the worker is retired instead.
+- [ ] Add `warm-adopt-reset` for both format commands. Reset partway
+  through a claimed warm-up with two waiters. Withhold the marker and
+  advance to the original deadline. Require exactly one cold START in
+  the same slot, both callbacks once and no failure charged to the pool.
+  Fire both old timers, marker and sentinel again after creating a new
+  pool with the same key. Assert no mutation, retry, proof or refill
+  from old events. Repeat with a timely marker (deliver once) and with
+  cancellation of the last waiter (retire without fallback).
+- [ ] Guard foreground events by process and claim identity. Guard pool
+  changes separately by generation, including cold fallback completion.
+  After reset, retire a stalled worker at the first deadline or terminal
+  event even when another slot is free.
+- [ ] Add `warm-adopt-log-write`. Force `file-error` writing the cached
+  `.log` after a delivered failure with two waiters. Repeat with an old
+  log present and with `--log-file` itself signaling `file-error`. Include
+  a non-quiet waiter. Require two callbacks, the original kind, `:log nil`,
+  no cold replay and complete slot and scratch cleanup. Check fallback
+  and tentative requests still follow their ordinary rules.
+- [ ] In core's `--compile-failed` guard log path creation and copying.
+  On file error warn the waiters and omit `:key` and `:log` from the
+  `--failure` call. Give `--report-failure` an optional `no-log` argument
+  to skip path lookup and linking on this path. Guard the diagnostic
+  for a failed sidecar write against another path error too.
+  Continue ordinary failure recording, fallback and notification.
 - [ ] Cancel during send and during conversion. Reuse
   the key immediately and fire the old sentinel. Verify the replacement
   remains registered, no stale notification, no leaked scratch files,
@@ -292,12 +336,14 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 **Files** — Modify `latex-to-svg-backend-latex.el` and both test files.
 
 - [ ] Add `warm-errors-source` with log fixtures from `-file-line-error`
-  runs: an error in LATEX, in a nested file, in `worker.tex` with a line
+  runs: an error in LATEX, in a nested file, in the generated main file with a line
   number that would fit the formula, in the marks after it, a LaTeX error
   over several lines, "I can't write on file" with a location, truncated
   text and a multiline Unicode formula. Check message, line and column
   independently, and that MESSAGE holds no file name.
 - [ ] Extend `--latex-formula-error (dir latex offset &optional body-file)`.
+  Pass the saved `./l2s-body-ID.tex` as BODY-FILE. Match that path exactly
+  for coordinates. Test a different ID and the same basename elsewhere.
   With BODY-FILE accept `FILE:LINE: ` as well as `! ` and follow the rules
   of the spec's "Errors". Count prefix newlines. Leave cold parsing as it
   is. Use the same form to classify a worker whose preamble fails before
@@ -310,21 +356,35 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   Strip only generator comments. Compare SVG content, marks, dimensions,
   paths, metadata and diagnostics, "on input line N" without its number.
   Verify the cached result on re-query.
+- [ ] Add `warm-corpus-inputs`. Put a valid but visibly different file
+  with the generated body's basename in a directory first on `TEXINPUTS`.
+  Set the search path before spawn and create the decoy before delivery.
+  Separately render `\input{body.tex}` with a project `body.tex` on
+  `\input@path`. Require actual ready claims, matching cold SVGs and
+  correct cached results for both cases.
 - [ ] Run the task 1 integration command with selector `warm-`. Require
   both corpora for enabling by default. Record skips and fix differences
   before release. Confirm no live test processes after teardown.
 
 ### Task 7 — Measure editing and decide defaults
 
-**Files** — Modify `dev/latex-to-svg-backend-benchmark.el`,
+**Files** — Modify `dev/latex-to-svg-backend-benchmark.el`, the integration suite,
 `dev/lualatex-warm-workers.md`, `README.md`, `CHANGELOG.md` and the
 LaTeX options if measurements support enabling them.
 
+- [ ] Add `warm-benchmark-api` to the integration suite. Simulate missing
+  SVG support and require no processes or timing samples. With SVG support
+  check a real batch miss, one successful callback and an immediate
+  image on re-query. Run the task 1 command with selector `warm-benchmark`.
 - [ ] Implement `latex-to-svg-backend-benchmark-warm (rounds jobs target)`
   returning per-workload samples. Exercise the public asynchronous API.
   Use the spec's workloads, fresh caches, explicit limits and
-  bounded waits. Supply a fixed positive X-HEIGHT. In batch Emacs enable
-  rendering on non-graphic displays and verify stored SVGs directly.
+  bounded waits. Check `latex-to-svg-backend-available-p` first. Report
+  missing SVG support without collecting timings. Run task 1's font
+  preparation outside the workload and report its cost separately.
+  In batch Emacs pass `:x-height 10 :color "#000000"` on every request
+  and re-query. Leave the obsolete `latex-to-svg-backend-render-on-non-graphic`
+  unset. Verify the stored SVG and the image returned on re-query.
   Check actual image placement in a graphical Markdown buffer separately.
   Count with `--warm-event-function`, and verify the
   counts against a scripted cold miss, ready hit and returned claim before

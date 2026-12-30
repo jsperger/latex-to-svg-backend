@@ -113,12 +113,27 @@ time, load average 7–9):
 
 The font memory in TeX's log (95 fonts, 60 MB) is a small part of this.
 
-The template of "The worker" below was then run through Emacs pipes with
+An earlier template with fixed scratch names was run through Emacs pipes with
 the backend's own marks and `dvisvgm` flags. Eleven cases gave the SVG of a
 full compile: with the base preamble inline, display, `align`, a trailing
 `%`, a color, non-ASCII text, `ngerman` and `french`; with Plex inline,
 `align` and `ngerman`. At a load average of 15–17 the DVI came 0.02–0.07 s
 after the line was sent, and the SVG about 0.25 s after that.
+
+
+### Pipe probe (2026-12-30)
+
+Emacs 32.0.50, LuaTeX 1.24.0 (TeX Live 2026), dvisvgm 3.6 on the
+same Mac, load 5.13. One serial sample each via the plan's `warm-probe`
+ERT command, with the DVI argv in “The worker” below. Setup ran a separate
+cold compile with the existing font database. Both output times start at
+release. RSS comes from `ps -o rss=` immediately before release.
+
+| Preamble | Setup | Ready | RSS | DVI | SVG |
+|---|---:|---:|---:|---:|---:|
+| Base | 381 ms | 371 ms | 177 MiB | 28 ms | 243 ms |
+| Base + German babel | 633 ms | 488 ms | 195 MiB | 30 ms | 259 ms |
+| Plex | 1584 ms | 1502 ms | 515 MiB | 55 ms | 254 ms |
 
 ### Editing bursts (simulated)
 
@@ -152,15 +167,21 @@ the render of the one before. See "Front ends" for what would.
 A worker is one run of the TeX program in its own scratch directory (see
 `latex-to-svg-backend--scratch-dir`), started with
 
-    PROGRAM -interaction=nonstopmode -halt-on-error -file-line-error -jobname=equation worker.tex
+    PROGRAM -interaction=nonstopmode -halt-on-error -file-line-error -jobname=equation ./l2s-worker-ID.tex
 
 and the environment of `latex-to-svg-backend--latex-environment`, as a
-compile is, with a pipe on its stdin. `-jobname=equation` keeps the names
+compile is, with a pipe on its stdin and `:noquery t`. `-jobname=equation` keeps the names
 a compile has today: `equation.log`, `equation.dvi`, `equation.aux`.
 `-file-line-error` makes an error name its file (see "Errors").
-`worker.tex` holds
+Generate a fresh 16-digit hexadecimal ID for each worker. Store both
+relative paths on the worker and use the literal `./` for both the main
+file and the body. A bare name lets `TEXINPUTS` select another file,
+even on a successful run. Fixed names in the scratch directory also
+shadow project inputs. For example, a formula containing `\input{body.tex}`
+would recursively read itself if the backend wrote it to `body.tex`.
+Keep the cache key independent of ID. `./l2s-worker-ID.tex` holds
 
-    \def\latextosvgbackendwait{\directlua{io.write(string.char(10), "TOKEN", string.char(10)) io.stdout:flush() if io.read("l") == nil then os.exit(1) end}\input{body.tex}}
+    \def\latextosvgbackendwait{\directlua{io.write(string.char(10), "TOKEN", string.char(10)) io.stdout:flush() if io.read("l") == nil then os.exit(1) end}\input{./l2s-body-ID.tex}}
     PREAMBLE
     MACROS
     \begin{document}
@@ -177,18 +198,18 @@ PREAMBLE and MACROS are the `:preamble` and `:macros` of
 "Ready"). Fonts that `unicode-math` and fontspec load at
 `\begin{document}` are loaded before the worker waits.
 
-At delivery, write `body.tex` in the worker directory using `utf-8-unix`.
+At delivery, write `./l2s-body-ID.tex` in the worker directory using `utf-8-unix`.
 It holds the cold writer's exact concatenation, `PREFIX + LATEX + "\n" +
 SUFFIX + "\end{document}"` and a newline, shared by both. An extra blank line before
 LATEX can change TeX layout and error offsets. The newline after LATEX
-protects the marks from a trailing `%`. `\end{document}` belongs in
-`body.tex`: with it in `worker.tex`, an unclosed `align` meets the end of a
+protects the marks from a trailing `%`. Keep `\end{document}` in the body.
+With it in the main file, an unclosed `align` meets the end of a
 file and reports "File ended while scanning use of \align" instead of
 "\begin{align} ... ended by \end{document}".
 
 Close the file before sending `go\n` once, which happens after both
-readiness and claim. Nothing of the equation is written before delivery, so
-until then a claimed worker can go back to its pool (see "Cancellation").
+readiness and claim. A claimed worker can return to its pool only before
+the body write begins (see "Cancellation").
 EOF must abort the worker without trying to load a missing body.
 
 On success use the existing DVI check, `dvisvgm` flags, store, metadata,
@@ -198,8 +219,7 @@ notification and cleanup. Each worker serves one equation and exits.
 
 Track readiness separately from ownership. The startup timer runs until
 the complete marker arrives, even after a claim. A worker is
-**undelivered** until delivery starts, that is, until its `body.tex` is
-written.
+**undelivered** until delivery starts, immediately before the body write.
 
 | State | Slot owner | Event and next state |
 |---|---|---|
@@ -217,8 +237,8 @@ capturing the output. An unclaimed marker releases the worker slot and
 wakes the scheduler. A claimed marker starts delivery directly. The
 idle TTL starts on entry to ready.
 
-- **Marker.** TOKEN is a random string made per worker (16 hex digits from
-  `random`, say `L2S-READY-3f9a...`), to minimize accidental matches in
+- **Marker.** TOKEN is `L2S-READY-ID` with the worker's random ID
+  substituted, to minimize accidental matches in
   preamble output. The worker writes it on a line of its own,
   ended by a newline: `texio.write_nl` does not end its line, which a
   filter waiting for a whole line would wait on forever, so `io.write`
@@ -411,11 +431,20 @@ must never change the persistent SVG key.
   deadline at claim too, since Emacs can delay a timer.
 - **Invalidation.** `latex-to-svg-backend-flush-format` resets every pool.
   `latex-to-svg-backend-invalidate-format` resets all variants of the
-  current preamble, including old macro and file stamps. Cancel pending
-  refills, timers and failure marks, retire unclaimed workers and free
-  their slots. Claimed jobs finish. Invalidate the old pool generation
-  before deleting processes so late events and in-flight completions
-  cannot recreate it. Start workers with `:noquery t`.
+  current preamble, including old macro and file stamps. Invalidate the
+  generation first. Cancel speculative refills and retries, clear failure
+  marks, retire unclaimed workers with their timers and free their slots.
+
+  Active claims keep their equation slots, waiters and original absolute
+  startup and claim deadlines. Check the process and claim identity for
+  foreground events even after the pool has gone. A timely marker still
+  delivers once if the inputs are fresh. The first deadline or terminal
+  event before readiness detaches and retires the worker and runs the
+  saved cold START once in the same slot. A worker from a reset pool
+  cannot return to warming, even with spare capacity. Cancelling the last
+  waiter retires the claim without fallback. Delivered jobs finish normally.
+  No old event or completion, including a cold fallback, may prove, refill,
+  retry or otherwise change a pool, even a new one with the same key.
 - **Exit.** With a worker always waiting, quitting Emacs would leave its
   scratch directory behind every time, until the daily cleanup. A function
   on `kill-emacs-hook` retires every worker. After a crash the pipe closes,
@@ -435,7 +464,7 @@ memory per pool generation. Limit each pool to one pending retry timer.
 |---|---|
 | Nonzero normal exit before the marker with a formula fault in `equation.log` | Disable this pool for the session. Reuse the fault classifier as "Errors" extends it, since a worker's log has the `FILE:LINE:` form, including its disk-error exclusion. |
 | Spawn error, unexpected startup exit (including status zero), startup signal, startup timeout or failed handoff (including a body that cannot be written) | Stop and clean up. Retry after 5 s, then 30 s. Disable on the third consecutive failure. |
-| Expiration, eviction, preemption, overdue without a free slot, disable or reset | Retire without failure or retry. |
+| Expiration, eviction, preemption, overdue without a free slot, disable or reset of unclaimed workers | Retire without failure or retry. Active claims follow "Invalidation". |
 | Cancellation of an undelivered claim | Return the worker to its pool (see "Cancellation"). |
 | Confirmed delivery | Use the normal chain outcome, including errors, missing DVI and converter failures. |
 
@@ -466,7 +495,16 @@ chain owns cleanup.
 
 ### Errors
 
-With `-file-line-error` TeX writes `./body.tex:4: Undefined control
+Saving diagnostics is best effort for every engine. In `--compile-failed`
+guard log path creation, reading and writing against `file-error`. If
+saving fails, report it once to the waiters and return `:log nil` even
+if a partial or older log exists. Neither the outcome nor its warning
+should look up that path again. Preserve the original fault classification, tentative
+and fallback rules, and call each live waiter's callback exactly once
+when its request ends. Cleanup must still release the slot and scratch
+directory. A log error after delivery never triggers a cold replay.
+
+With `-file-line-error` TeX writes `./l2s-body-ID.tex:4: Undefined control
 sequence.` where it wrote `! Undefined control sequence.`, and names the
 innermost open file (`./nest.tex:2:`). No tracking of the files opened and
 closed in the log is needed. Reuse `--latex-formula-error` with OFFSET equal
@@ -475,9 +513,9 @@ to the newline count of PREFIX, and for a warm job:
 - accept as the first error either `! ` or `FILE:LINE: ` at the start of a
   line, FILE ending in an extension, and leave the location out of MESSAGE.
   Apply the disk-error exclusion ("I can't write on file") after that;
-- give LINE only when FILE is `./body.tex` and the line less OFFSET lies
-  inside LATEX. An error in another file, in `worker.tex`, or in the marks
-  and `\end{document}` after LATEX has neither coordinate;
+- give LINE only when FILE exactly matches this worker's saved relative
+  body path and the line less OFFSET lies inside LATEX. Errors in other
+  files, the marks or `\end{document}` have neither coordinate;
 - take COLUMN from the `l.N` line as today, only when N is that same line.
 
 Messages then match those of a cold compile, except for line numbers TeX
@@ -521,7 +559,7 @@ queued never claims a worker.
 - `latex-to-svg-backend--warm-event-function`, nil or an internal function
   called with each start, claim, delivery, return and retirement and its
   reason. The benchmark counts with it. It never gets environment values.
-- `latex-to-svg-backend--compile` writes `body.tex` instead of
+- `latex-to-svg-backend--compile` writes `./l2s-body-ID.tex` instead of
   `equation.tex` for a warm compile and computes OFFSET from PREFIX alone.
 - Only for LuaTeX (`latex-to-svg-backend--luatex-p`): `\directlua` is
   LuaTeX's. pdfTeX keeps its `.fmt` file; a warm worker on top of it would
@@ -550,12 +588,17 @@ ERT, with `latex-to-svg-backend-tests--with-fake-processes`:
   a refill starts while a request runs, and not while one is queued;
 - a worker that exits between being chosen and being sent the line: the
   request compiles cold;
-- a request claims a ready worker: `body.tex` holds PREFIX, LATEX and
+- a request claims a ready worker: its generated body holds PREFIX, LATEX and
   SUFFIX, one line is sent, the SVG and metadata are stored;
 - failures: all rows of "Failures"; a claimed worker that
   fails before delivery preserves waiters during cold fallback. Check
   backoff times and that a new key bypasses suppression. Clear it with
-  `invalidate-format`;
+  `invalidate-format`. Fail the cache log write after delivery with two
+  waiters. Check both outcomes, nil log paths, cleanup and no replay;
+- reset a claimed warm-up with two waiters, then withhold the marker.
+  Advance through both original deadlines and fire old events again.
+  Require one cold start, both callbacks and no stale pool activity.
+  Repeat with a timely marker and with cancellation before the deadline;
 - pools: two buffers with equal inputs share a pool; closing one keeps it;
   a changed binary stamp or declared file stamp retires its workers; a
   texres toolchain never gets a worker; the global maximum evicts the
@@ -569,20 +612,42 @@ ERT, with `latex-to-svg-backend-tests--with-fake-processes`:
 - with `latex-to-svg-backend-warm-workers` 0, or a non-LuaTeX program,
   nothing changes.
 
+Before real probes, corpus runs and timed workloads, run one ordinary
+`dvilualatex` compile per toolchain and font setup in a private scratch
+directory. Use the same font cache as the subsequent runs. Allow 300 s
+for this setup, including any first-use luaotfload database generation.
+Require exit zero and readable DVI. Record elapsed setup time separately,
+clean up on every exit and report a setup timeout as a failure. Keep
+the production startup timeout and the probe's marker deadline at 30 s.
+This preparation belongs only to the test and benchmark harness. Leave
+the backend cache and worker pools empty for the first measured request.
+
 End to end, require `dvilualatex` and `dvisvgm`: the SVGs of a corpus (inline,
 display, `align`, a numbered equation, a colored one) through a warm
 worker equal those of full compiles after stripping only generator header
 comments. Compare metadata, baseline, x-height, dimensions and paths.
 Include trailing comments, Unicode, `ngerman` and `french` babel, multiline
 errors, an unclosed environment and a nested input. Compare error messages
-after replacing the numbers of "on input line N".
+after replacing the numbers of "on input line N". Include two file
+lookup cases. Put a different valid body first on `TEXINPUTS` under the
+generated body's basename and require the requested SVG. Separately,
+load a project's `body.tex` from a formula via `\input@path` and require
+the same SVG as cold. Check the content in both cases even on exit zero.
 Run base and Plex fixtures separately and report missing dependencies.
 
 ### Benchmarks
 
-Through Emacs, not from the shell, extending
-`dev/latex-to-svg-backend-benchmark.el`. Compare cold LuaTeX, phase 1 and,
-later, phase 2, under the same `latex-to-svg-backend-jobs`. Record median
+Extend `dev/latex-to-svg-backend-benchmark.el`. Check
+`latex-to-svg-backend-available-p` before timing. Without SVG support
+report the missing capability and collect no samples. In batch Emacs
+use the public API with `:x-height 10 :color "#000000"` on requests and
+re-queries. Leave the obsolete `latex-to-svg-backend-render-on-non-graphic`
+unset. Verify stored SVGs and returned images, then check actual placement
+separately in a graphical Markdown buffer. Report font setup separately
+from the first backend request in a fresh Emacs.
+
+Compare cold LuaTeX, phase 1 and, later, phase 2 under the same
+`latex-to-svg-backend-jobs`. Record median
 and p95 latency, CPU time, peak resident memory of all TeX processes and
 the ready hit rate (ready claims divided by distinct eligible cache
 misses). Report warming transfers, cold starts, retries, cancellations
