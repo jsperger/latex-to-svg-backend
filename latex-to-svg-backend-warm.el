@@ -1,6 +1,8 @@
 ;;; latex-to-svg-backend-warm.el --- Single-use LuaTeX workers -*- lexical-binding: t -*-
 
-;; This file is part of latex-to-svg-backend, distributed under GPLv3 or later.
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is part of latex-to-svg-backend.
 
 ;;; Commentary:
 
@@ -151,6 +153,8 @@ Slot ownership is handled by the caller."
 ;;;; invalidates speculative callbacks without cancelling foreground jobs.
 
 (cl-defstruct (latex-to-svg-backend--warm-pool (:constructor latex-to-svg-backend--warm-new-pool) (:conc-name latex-to-svg-backend--pool-))
+  ;; WANT is nil or the number of starts left in this fill.  STARTS
+  ;; counts consecutive failed fills, independently of delivery errors.
   snapshot recent keys proven want warm-time cold-time retry disabled
   (starts 0) (sends 0))
 
@@ -350,8 +354,8 @@ be transferred.  Return a pair of worker and prior slot owner, or nil."
          (key (latex-to-svg-backend--ww-key w)) (cold (latex-to-svg-backend--ww-cold w))
          (state (latex-to-svg-backend--ww-state w)))
     (when owned (remhash key latex-to-svg-backend--processes))
-    ;; A program that prints the marker and exits must not be restarted
-    ;; until the pool reaches its target.
+    ;; A program that prints the marker and exits must not restart
+    ;; without fresh demand.
     (when (eq state 'ready) (setf (latex-to-svg-backend--pool-want pool) nil))
     (unless (or (eq state 'ready) (eq reason 'stale)
                 (and key (not owned)) (not (latex-to-svg-backend--warm-live-p pool)))
@@ -444,7 +448,12 @@ keeps old deadlines from acting on the next use of the same process."
     (if (eq event 'ready)
         (let ((now (funcall latex-to-svg-backend--warm-now-function)))
           (when (latex-to-svg-backend--warm-live-p pool)
-            (setf (latex-to-svg-backend--pool-starts pool) 0 (latex-to-svg-backend--pool-warm-time pool) (- now (latex-to-svg-backend--ww-start w))))
+            (setf (latex-to-svg-backend--pool-warm-time pool) (- now (latex-to-svg-backend--ww-start w)))
+            ;; A single marker is only partial success if another start
+            ;; is due or another worker has yet to report readiness.
+            (unless (or (latex-to-svg-backend--pool-want pool)
+                        (seq-some #'latex-to-svg-backend--ww-scan (latex-to-svg-backend--warm-waiting pool)))
+              (setf (latex-to-svg-backend--pool-starts pool) 0)))
           (latex-to-svg-backend--warm-event w 'ready)
           (if (eq (latex-to-svg-backend--ww-state w) 'claimed)
               (latex-to-svg-backend--warm-begin w)
@@ -464,27 +473,29 @@ keeps old deadlines from acting on the next use of the same process."
         (latex-to-svg-backend--warm-discard victim 'evicted)
         t)))
 
-(defun latex-to-svg-backend--warm-below-target-p (pool)
-  (< (length (latex-to-svg-backend--warm-waiting pool)) latex-to-svg-backend-warm-workers))
+(defun latex-to-svg-backend--warm-shortfall (pool)
+  "Return how many more workers POOL can use, or nil if full."
+  (let ((missing (- (min latex-to-svg-backend-warm-workers latex-to-svg-backend-warm-workers-max)
+                    (length (latex-to-svg-backend--warm-waiting pool)))))
+    (when (> missing 0) missing)))
 
 (defun latex-to-svg-backend--warm-refill ()
-  "Fill each pool with an opportunity to its target while demand leaves room.
-An opportunity outlasts a wait for a free slot.  It ends once the
-target is met, or when no worker may be started."
+  "Spend pending starts while the queue is empty and slots are free.
+Only new demand or a retry can replenish a pool's remaining starts."
   (latex-to-svg-backend--warm-reconcile)
   (dolist (pool latex-to-svg-backend--warm-pools)
     (while (and (latex-to-svg-backend--pool-want pool) (not latex-to-svg-backend--queue) (latex-to-svg-backend--free-slot-p))
       (if (not (and (latex-to-svg-backend--warm-live-p pool) (latex-to-svg-backend--warm-fresh-p pool)
-                    (latex-to-svg-backend--warm-below-target-p pool)
+                    (latex-to-svg-backend--warm-shortfall pool)
                     (latex-to-svg-backend--warm-room-p pool)))
           (setf (latex-to-svg-backend--pool-want pool) nil)
-        (let ((w (latex-to-svg-backend--warm-make :pool pool :handler #'latex-to-svg-backend--warm-handle)))
+        (let ((w (latex-to-svg-backend--warm-make :pool pool :handler #'latex-to-svg-backend--warm-handle))
+              (left (1- (latex-to-svg-backend--pool-want pool))))
+          ;; Spend before launch.  Even a synchronous failure, preemption
+          ;; or expiration must not return this start to the pool.
+          (setf (latex-to-svg-backend--pool-want pool) (when (> left 0) left))
           (push (latex-to-svg-backend--ww-owner w) latex-to-svg-backend--running)
-          ;; A failed start drops the opportunity (see
-          ;; `latex-to-svg-backend--warm-retry').
-          (latex-to-svg-backend--warm-call pool (lambda () (latex-to-svg-backend--warm-start w (latex-to-svg-backend--pool-snapshot pool)))))
-        (unless (latex-to-svg-backend--warm-below-target-p pool)
-          (setf (latex-to-svg-backend--pool-want pool) nil))))))
+          (latex-to-svg-backend--warm-call pool (lambda () (latex-to-svg-backend--warm-start w (latex-to-svg-backend--pool-snapshot pool)))))))))
 
 (defun latex-to-svg-backend--warm-defer ()
   (when (and (not latex-to-svg-backend--warm-refill-timer) (seq-some #'latex-to-svg-backend--pool-want latex-to-svg-backend--warm-pools))
@@ -497,9 +508,9 @@ target is met, or when no worker may be started."
             latex-to-svg-backend--warm-refill-timer timer))))
 
 (defun latex-to-svg-backend--warm-want (pool)
-  "Record one refill opportunity in POOL, coalescing repeated requests."
+  "Allow one start per missing worker in POOL, coalescing requests."
   (when (and (latex-to-svg-backend--pool-proven pool) (latex-to-svg-backend--warm-live-p pool))
-    (setf (latex-to-svg-backend--pool-want pool) t)
+    (setf (latex-to-svg-backend--pool-want pool) (latex-to-svg-backend--warm-shortfall pool))
     (latex-to-svg-backend--fill-slots)))
 
 (defun latex-to-svg-backend--warm-prove (pool)

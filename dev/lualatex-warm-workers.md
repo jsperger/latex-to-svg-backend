@@ -346,15 +346,20 @@ so a synchronous burst can finish enqueueing. Start a refill only when the
 queue is empty and a slot is free; running requests do not block it, and a
 later request can preempt it. Recheck before each start.
 
-Process opportunities newest first. Count every undelivered worker, claimed
-or not, toward the target and the global cap, so a worker returned by a
-cancellation never makes one too many. Keep outstanding demand while waiting
-for a slot, consume it once the target is met, and drop it if blocked by the
-global cap with no eligible victim or if a ready worker exits unexpectedly.
-A completed refill, eviction, TTL, preemption, return or flush creates no
-opportunity. Each request thus pays for at most one fill of its pool to the
-target, and with no requests nothing starts. Only the
-bounded retries below can restart a failed refill without another request.
+Process opportunities newest first. Each opportunity allows one start per
+missing worker, up to the smaller of the target and the global cap. Count
+all undelivered workers in that pool, including claims. A new opportunity
+updates the remaining count to the current shortfall. Repeated requests
+do not add their counts together.
+
+Keep unused starts while waiting for a slot. Deduct one before each launch.
+Recheck the target and global cap before starting each worker. Drop unused
+starts if the pool is full, the cap blocks another launch with no eligible
+victim, or a ready worker exits unexpectedly. Expiration, preemption,
+eviction, return and flush never restore a spent start. For example, if
+one slot fills a target of three, each worker may expire before the next
+is ready. The pool still stops after three starts. Only the bounded
+retries below can restart a failed refill without another request.
 Drop empty pools with no outstanding work, retry or failure mark.
 This prevents an expired pool from recreating itself indefinitely.
 
@@ -470,8 +475,11 @@ memory per pool generation. Limit each pool to one pending retry timer.
 
 During backoff or suppression retire other unclaimed workers, discard
 refill opportunities and serve requests cold. Ignore stale retry timers.
-A retry becomes one refill opportunity. A completed readiness
-handshake resets startup failures. An unexpected exit while ready
+A retry becomes one refill opportunity. Reset startup failures on a
+readiness marker only when no starts remain and every other waiting worker
+has also reported readiness. If the first worker starts but the second
+always fails, the pool retries after 5 s and 30 s and stops on the third
+failure. An unexpected exit while ready
 retires the worker without automatic refill, so a program that repeatedly
 prints the marker and exits cannot loop. Count repeated delivery failures
 separately until a successful send. A different key starts clean.

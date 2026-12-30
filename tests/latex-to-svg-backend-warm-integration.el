@@ -21,10 +21,13 @@
   (latex-to-svg-backend-tests--require-tools)
   (let ((latex-to-svg-backend-benchmark--prepared nil)
         (latex-to-svg-backend-benchmark--setup-timeout 0)
+        ;; Model a previous converter disappearing during this check.
+        (previous (make-pipe-process :name "previous-converter" :noquery t))
         (before (process-list)))
+    (delete-process previous)
     (should-error (latex-to-svg-backend-benchmark-warm-probe) :type 'latex-to-svg-backend-benchmark-timeout)
     (should-not latex-to-svg-backend-benchmark--prepared)
-    (should (equal (process-list) before)))
+    (should-not (seq-difference (process-list) before)))
   (should (numberp (latex-to-svg-backend-benchmark-prepare-fonts))))
 
 (defun latex-to-svg-backend-tests--probe (packages)
@@ -170,7 +173,7 @@
         (latex-to-svg-backend-benchmark-warm-workloads '(first)))
     (cl-letf (((symbol-function 'latex-to-svg-backend-available-p) #'ignore))
       (should (equal (latex-to-svg-backend-benchmark-warm 1 1 0) '(:skipped no-svg)))
-      (should (equal before (process-list))))
+      (should-not (seq-difference (process-list) before)))
     (latex-to-svg-backend-tests--require-tools)
     (skip-unless (latex-to-svg-backend-available-p))
     (let ((row (car (plist-get (latex-to-svg-backend-benchmark-warm 1 1 0) :samples))))

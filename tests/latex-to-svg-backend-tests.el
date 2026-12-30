@@ -34,7 +34,13 @@
 (require 'latex-to-svg-backend)
 (require 'lisp-mnt)
 
-;;;; Version
+;;;; Package headers
+
+(ert-deftest warm-worker-license-header ()
+  ;; MELPA needs a machine-readable license or the full GNU notice.
+  (with-temp-buffer
+    (insert-file-contents (locate-library "latex-to-svg-backend-warm.el" t))
+    (should (equal "GPL-3.0-or-later" (lm-header "SPDX-License-Identifier")))))
 
 (ert-deftest latex-to-svg-backend-version-matches-the-header ()
   ;; The constant a front-end reads is the `Version:' header, so a
@@ -5242,6 +5248,93 @@ OUTPUT dump.fmt\n" root base sty outside)))
      (should (equal seen (list (list 'setup "dvilua-direct" nil root
                                      latex-to-svg-backend-dvisvgm-program "L2S"))))
      (should-not latex-to-svg-backend--running))))
+
+(ert-deftest warm-pool-partial-failure-backoff ()
+  ;; A machine may have room for the first worker but fail to start
+  ;; the second.  The first marker must not restart the retry sequence.
+  (dolist (slots '(1 2))
+    (latex-to-svg-backend-tests--with-workers
+     (setq latex-to-svg-backend-jobs slots
+           latex-to-svg-backend-warm-workers 2
+           latex-to-svg-backend-warm-workers-max 2)
+     (let ((pool (latex-to-svg-backend-tests--context)))
+       (latex-to-svg-backend--warm-prove pool)
+       (advance 0)
+       (dolist (delay '(5 30 nil))
+         (latex-to-svg-backend-tests--ready (car (last latex-to-svg-backend--warm-workers)))
+         (advance 0)
+         (should (= 2 (length latex-to-svg-backend--warm-workers)))
+         (latex-to-svg-backend-tests--finish-fake-process
+          (latex-to-svg-backend--ww-process (car latex-to-svg-backend--warm-workers)) 1)
+         (should-not (or latex-to-svg-backend--warm-workers latex-to-svg-backend--running))
+         (when delay
+           (advance (1- delay))
+           (should-not latex-to-svg-backend--warm-workers)
+           (advance 1)))
+       (advance 300)
+       (should (latex-to-svg-backend--pool-disabled pool))
+       (should-not (or l2s-timers latex-to-svg-backend--warm-workers latex-to-svg-backend--running))
+       (should (= 6 (length l2s-test-processes)))))))
+
+(ert-deftest warm-pool-success-clears-backoff ()
+  (latex-to-svg-backend-tests--with-workers
+   (setq latex-to-svg-backend-jobs 1
+         latex-to-svg-backend-warm-workers 2
+         latex-to-svg-backend-warm-workers-max 2)
+   (let ((pool (latex-to-svg-backend-tests--context)))
+     (latex-to-svg-backend--warm-prove pool)
+     (advance 0)
+     (latex-to-svg-backend-tests--finish-fake-process (car l2s-test-processes) 1)
+     (advance 5)
+     (dotimes (_ 2)
+       (latex-to-svg-backend-tests--ready (car latex-to-svg-backend--warm-workers))
+       (advance 0))
+     (should (= 2 (length (latex-to-svg-backend--warm-waiting pool))))
+     ;; Losing a ready worker needs fresh demand.  After the successful
+     ;; fill the next startup failure must get the short delay again.
+     (latex-to-svg-backend-tests--finish-fake-process (car l2s-test-processes) 1)
+     (latex-to-svg-backend--warm-want pool)
+     (advance 0)
+     (latex-to-svg-backend-tests--finish-fake-process (car l2s-test-processes) 1)
+     (advance 5)
+     (should (= 1 (length latex-to-svg-backend--warm-workers)))
+     (latex-to-svg-backend--warm-reset))))
+
+(ert-deftest warm-pool-expiration-during-fill ()
+  (latex-to-svg-backend-tests--with-workers
+   (setq latex-to-svg-backend-jobs 1
+         latex-to-svg-backend-warm-workers 3
+         latex-to-svg-backend-warm-workers-max 3
+         latex-to-svg-backend-warm-worker-ttl 1)
+   (latex-to-svg-backend--warm-prove (latex-to-svg-backend-tests--context))
+   (advance 0)
+   ;; Startup takes longer than the TTL of the previous worker.
+   (dotimes (_ 3)
+     (advance 2)
+     (latex-to-svg-backend-tests--ready (car latex-to-svg-backend--warm-workers))
+     (advance 0))
+   (advance 2)
+   (should (= 3 (length l2s-test-processes)))
+   (should-not (or latex-to-svg-backend--warm-workers latex-to-svg-backend--running
+                   latex-to-svg-backend--warm-pools l2s-timers))))
+
+(ert-deftest warm-pool-preemption-during-fill ()
+  (latex-to-svg-backend-tests--with-workers
+   (setq latex-to-svg-backend-jobs 1
+         latex-to-svg-backend-warm-workers 2
+         latex-to-svg-backend-warm-workers-max 2)
+   (let ((pool (latex-to-svg-backend-tests--context)))
+     (latex-to-svg-backend--warm-prove pool)
+     (latex-to-svg-backend--warm-want pool)
+     (advance 0)
+     (dotimes (_ 6)
+       (latex-to-svg-backend--schedule "other" #'ignore 'ratex)
+       (should (equal latex-to-svg-backend--running '("other")))
+       (latex-to-svg-backend--compile-done "other")
+       (advance 0))
+     (should (= 2 (length l2s-test-processes)))
+     (should-not (or latex-to-svg-backend--warm-workers latex-to-svg-backend--running
+                     latex-to-svg-backend--warm-pools l2s-timers)))))
 
 (provide 'latex-to-svg-backend-tests)
 
