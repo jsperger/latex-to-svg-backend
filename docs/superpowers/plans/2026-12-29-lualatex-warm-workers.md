@@ -186,7 +186,7 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 
 **Files** — Modify `latex-to-svg-backend-core.el` and offline tests.
 
-- [ ] Add `warm-slots-fifo`, `warm-slots-transfer` and `warm-slots-preempt`
+- [x] Add `warm-slots-fifo`, `warm-slots-transfer` and `warm-slots-preempt`
   for all four one-slot examples in the spec. Add a full queue with an
   unmatched head and a matching second request. Assert no bypass. With
   two slots and both worker types available, assert ready wins with
@@ -194,27 +194,27 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   assert the head retires it (youngest first), starts cold at once and
   records no failure, retry or refill opportunity. Repeat with a RaTeX
   head, which has no DISPATCH.
-- [ ] Extend `--schedule (key start &optional engine dispatch)`. Preserve
+- [x] Extend `--schedule (key start &optional engine dispatch)`. Preserve
   the first three queue fields. DISPATCH supplies `:choose` taking
   FREE-P and returning nil or a pair of worker identity and prior slot
   owner (nil for ready), and `:claim` taking WORKER. START stays nullary.
   Keep worker owners unique opaque symbols so equation string comparison
   and deletion never traverse mutable worker structures.
-- [ ] Add `--preempt-function` to core, nil or a function of no arguments
+- [x] Add `--preempt-function` to core, nil or a function of no arguments
   returning non-nil when it retired one unclaimed warming worker, youngest
   first. `--fill-slots` calls it for any head left without a slot after the
   transfer check. The warm module sets it when it loads.
-- [ ] Add `warm-slots-return`. In `--stop`, call the process property
+- [x] Add `warm-slots-return`. In `--stop`, call the process property
   `latex-to-svg-backend-release` instead of `delete-process` when it is
   there. The function puts the worker's owner back in place of KEY, so the
   running count does not change, and the queue is drained once.
-- [ ] In `--fill-slots` peek before popping. Replace a warming owner in
+- [x] In `--fill-slots` peek before popping. Replace a warming owner in
   place or reserve a free slot. Run the selected closure through
   `--start-compile`. Add `--release-worker-slot (owner)` that never
   touches pending waiters. Guard recursive drains and expose a deferred
   refill hook, run only when the queue is empty and a slot is free. Running
   requests do not hold it back.
-- [ ] Run `warm-slots` with synchronous start failure and cancellation
+- [x] Run `warm-slots` with synchronous start failure and cancellation
   from a callback. Assert maximum running count never exceeds the limit,
   final queue and running list empty and ordinary engines unchanged.
 

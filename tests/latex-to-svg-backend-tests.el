@@ -4559,6 +4559,81 @@ OUTPUT dump.fmt\n" root base sty outside)))
       (latex-to-svg-backend--warm-shutdown)
       (should-not (file-directory-p (latex-to-svg-backend--ww-dir b))))))
 
+
+
+(ert-deftest warm-slots-fifo ()
+  (latex-to-svg-backend-tests--with-workers
+    (let ((latex-to-svg-backend-jobs 1) (latex-to-svg-backend--running (list "busy")) started)
+      (dolist (key '("a" "b" "c" "d" "e"))
+        (let ((name key))
+          (latex-to-svg-backend--schedule name (lambda () (push name started)) 'latex nil)))
+      (latex-to-svg-backend--schedule "ready" #'ignore 'latex
+                  (list :choose (lambda (free) (and free '(ready)))
+                        :claim (lambda (w) (push w started))))
+      (should-not started)
+      (dolist (key '("busy" "a" "b" "c" "d" "e" "ready"))
+        (should (equal latex-to-svg-backend--running (list key)))
+        (latex-to-svg-backend--compile-done key))
+      (should (equal (reverse started) '("a" "b" "c" "d" "e" ready)))
+      (should-not (or latex-to-svg-backend--queue latex-to-svg-backend--running)))))
+
+(ert-deftest warm-slots-transfer ()
+  (latex-to-svg-backend-tests--with-workers
+    (dolist (latex-to-svg-backend-jobs '(1 2))
+      (let* ((owner (make-symbol "owner")) (latex-to-svg-backend--running (list owner)) chosen)
+        (latex-to-svg-backend--schedule "a" #'ignore 'latex
+                    (list :choose (lambda (free)
+                                    (if free '(ready) (cons 'warming owner)))
+                          :claim (lambda (w) (setq chosen w))))
+        (should (eq chosen (if (= latex-to-svg-backend-jobs 1) 'warming 'ready)))
+        (should (= latex-to-svg-backend-jobs (length latex-to-svg-backend--running)))
+        (latex-to-svg-backend--compile-done "a")
+        (latex-to-svg-backend--release-worker-slot owner)
+        (should-not latex-to-svg-backend--running)))))
+
+(ert-deftest warm-slots-preempt ()
+  (latex-to-svg-backend-tests--with-workers
+    (dolist (engine '(latex ratex))
+      (let* ((latex-to-svg-backend-jobs 1) (latex-to-svg-backend--running (list 'owner))
+             (latex-to-svg-backend--preempt-function
+              (lambda () (when (memq 'owner latex-to-svg-backend--running)
+                           (latex-to-svg-backend--release-worker-slot 'owner) t)))
+             started)
+        (latex-to-svg-backend--schedule "a" (lambda () (push 'cold started)) engine
+                    (when (eq engine 'latex) (list :choose #'ignore)))
+        (should (equal started '(cold)))
+        (should (equal latex-to-svg-backend--running '("a")))
+        (latex-to-svg-backend--compile-done "a")
+        (should-not latex-to-svg-backend--running)))))
+
+(ert-deftest warm-slots-return ()
+  (latex-to-svg-backend-tests--with-workers
+    (let ((p (vector 'fake 'run 0 nil)) (latex-to-svg-backend--running (list "a")))
+      (process-put p 'latex-to-svg-backend-release
+                   (lambda () (latex-to-svg-backend--transfer-slot "a" 'owner)))
+      (puthash "a" p latex-to-svg-backend--processes)
+      (latex-to-svg-backend--stop "a")
+      (should (equal latex-to-svg-backend--running '(owner)))
+      (should (process-live-p p))
+      (should-not (gethash "a" latex-to-svg-backend--processes))
+      (latex-to-svg-backend--release-worker-slot 'owner)
+      (should-not latex-to-svg-backend--running))))
+
+(ert-deftest warm-slots-reentrant ()
+  (latex-to-svg-backend-tests--with-workers
+    (let ((latex-to-svg-backend-jobs 1) (latex-to-svg-backend--running (list "busy")) called)
+      (puthash "bad" (list (latex-to-svg-backend--waiter
+                            (lambda (_)
+                              (latex-to-svg-backend--stop "cancel")
+                              (latex-to-svg-backend--schedule "next" (lambda () (setq called latex-to-svg-backend--running))))
+                            t)) latex-to-svg-backend--pending)
+      (latex-to-svg-backend--schedule "bad" (lambda () (error "Setup failed")))
+      (latex-to-svg-backend--schedule "cancel" (lambda () (ert-fail "Cancelled job ran")))
+      (latex-to-svg-backend--compile-done "busy")
+      (should (equal called '("next")))
+      (latex-to-svg-backend--compile-done "next")
+      (should-not (or latex-to-svg-backend--queue latex-to-svg-backend--running)))))
+
 (provide 'latex-to-svg-backend-tests)
 
 ;;; latex-to-svg-backend-tests.el ends here

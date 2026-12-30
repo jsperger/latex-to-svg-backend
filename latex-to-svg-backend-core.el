@@ -164,12 +164,12 @@ end.  A compile holds its place from its first process to its last:
 ;; `latex-to-svg-backend--schedule').  A compile holds its slot until
 ;; `latex-to-svg-backend--compile-done', across all its processes.
 (defvar latex-to-svg-backend--queue nil
-  "Compiles waiting for a slot, oldest first, as (KEY START ENGINE) lists.
+  "Compiles waiting for a slot, oldest first, as (KEY START ENGINE DISPATCH) lists.
 START is a function of no arguments that starts the compile of KEY by
 ENGINE.")
 
 (defvar latex-to-svg-backend--running nil
-  "Content keys of the compiles holding a slot.")
+  "Equation keys and opaque worker symbols holding slots.")
 
 (defvar latex-to-svg-backend--processes (make-hash-table :test 'equal)
   "In-memory map of content key to the process of its compile running now.
@@ -1070,22 +1070,63 @@ deletes DIR and does not call DONE."
   "Return how many compiles may run at once (see `latex-to-svg-backend-jobs')."
   (max 1 (or latex-to-svg-backend-jobs (num-processors))))
 
-(defun latex-to-svg-backend--schedule (key start &optional engine)
-  "Start the compile of KEY by ENGINE by calling START once a slot is free.
-START is a function of no arguments.  Compiles start in the order they
-were scheduled.  ENGINE is as for `latex-to-svg-backend--failure'."
-  (setq latex-to-svg-backend--queue
-        (nconc latex-to-svg-backend--queue (list (list key start engine))))
+(defvar latex-to-svg-backend--preempt-function nil)
+(defvar latex-to-svg-backend--reconcile-function nil)
+(defvar latex-to-svg-backend--refill-function nil)
+(defvar latex-to-svg-backend--draining nil)
+(defvar latex-to-svg-backend--drain-again nil)
+
+(defun latex-to-svg-backend--schedule (key start &optional engine dispatch)
+  "Queue START for KEY and ENGINE, with optional worker DISPATCH.
+The chooser receives a free-slot flag and returns (WORKER . OWNER)
+or nil.  A nil OWNER needs a free slot.  The claim function receives
+WORKER once KEY owns its slot."
+  (setq latex-to-svg-backend--queue (nconc latex-to-svg-backend--queue (list (list key start engine dispatch))))
   (latex-to-svg-backend--fill-slots))
 
+(defun latex-to-svg-backend--free-slot-p ()
+  (< (length latex-to-svg-backend--running) (latex-to-svg-backend--jobs)))
+
+(defun latex-to-svg-backend--transfer-slot (from to)
+  (setcar (member from latex-to-svg-backend--running) to))
+
+(defun latex-to-svg-backend--release-worker-slot (owner)
+  (when (memq owner latex-to-svg-backend--running)
+    (setq latex-to-svg-backend--running (delq owner latex-to-svg-backend--running))
+    (latex-to-svg-backend--fill-slots)))
+
+(defun latex-to-svg-backend--dispatch-head ()
+  "Try the oldest request and return non-nil if progress was made."
+  (pcase-let* ((job (car latex-to-svg-backend--queue))
+               (`(,key ,start ,engine ,dispatch) job)
+               (choose (plist-get dispatch :choose))
+               (choice (and choose (funcall choose (latex-to-svg-backend--free-slot-p))))
+               (owner (cdr choice)))
+    (cond
+     ;; Selection may retire stale workers and trigger a synchronous drain.
+     ((not (eq job (car latex-to-svg-backend--queue))) t)
+     ((or owner (latex-to-svg-backend--free-slot-p))
+      (pop latex-to-svg-backend--queue)
+      (if owner (latex-to-svg-backend--transfer-slot owner key) (push key latex-to-svg-backend--running))
+      (latex-to-svg-backend--start-compile
+       key (if choice
+               (lambda () (funcall (plist-get dispatch :claim) (car choice)))
+             start)
+       engine)
+      t)
+     (latex-to-svg-backend--preempt-function (funcall latex-to-svg-backend--preempt-function)))))
+
 (defun latex-to-svg-backend--fill-slots ()
-  "Start queued compiles while a slot is free."
-  (while (and latex-to-svg-backend--queue
-              (< (length latex-to-svg-backend--running)
-                 (latex-to-svg-backend--jobs)))
-    (pcase-let ((`(,key ,start ,engine) (pop latex-to-svg-backend--queue)))
-      (push key latex-to-svg-backend--running)
-      (latex-to-svg-backend--start-compile key start engine))))
+  "Drain demand in FIFO order before requesting a deferred refill."
+  (if latex-to-svg-backend--draining
+      (setq latex-to-svg-backend--drain-again t)
+    (let ((latex-to-svg-backend--draining t) (latex-to-svg-backend--drain-again t))
+      (while latex-to-svg-backend--drain-again
+        (setq latex-to-svg-backend--drain-again nil)
+        (when latex-to-svg-backend--reconcile-function (funcall latex-to-svg-backend--reconcile-function))
+        (while (and latex-to-svg-backend--queue (latex-to-svg-backend--dispatch-head)))
+        (when (and latex-to-svg-backend--refill-function (not latex-to-svg-backend--queue) (latex-to-svg-backend--free-slot-p))
+          (funcall latex-to-svg-backend--refill-function))))))
 
 (defun latex-to-svg-backend--start-compile (key start &optional engine)
   "Call START, which starts the compile of KEY in the slot KEY holds.
@@ -1175,8 +1216,10 @@ to call."
     ;; First, as `delete-process' runs the sentinel, which finds the
     ;; process missing and does not end the compile.
     (remhash key latex-to-svg-backend--processes)
-    (delete-process process)
-    (latex-to-svg-backend--compile-done key)))
+    (if-let* ((release (process-get process 'latex-to-svg-backend-release)))
+        (progn (funcall release) (latex-to-svg-backend--fill-slots))
+      (delete-process process)
+      (latex-to-svg-backend--compile-done key))))
 
 (defun latex-to-svg-backend--report-failure (key latex engine &optional message)
   "Warn that ENGINE could not compile LATEX, whose content key is KEY.
