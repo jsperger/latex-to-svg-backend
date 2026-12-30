@@ -7,8 +7,9 @@ a compatible LuaTeX worker is already waiting.
 
 **Architecture** — The FIFO scheduler can transfer an existing warm-up
 slot to the oldest request. A single-use process waits after the preamble,
-then joins the existing DVI conversion and cache path. Successful renders
-trigger bounded speculative work only when foreground demand drains.
+then joins the existing DVI conversion and cache path. Each use of a worker,
+whatever becomes of its formula, allows one bounded speculative refill. A
+cancelled claim returns its worker until the worker has been sent its line.
 
 **Tech stack** — Emacs Lisp with lexical binding, ERT, Emacs process pipes,
 LuaTeX and dvisvgm.
@@ -22,11 +23,13 @@ Implement phase 1 only. Keep the batching prototype outside this change.
 - Limit warm dispatch to toolchains whose `:engine` is `latex`, with
   `--luatex-p` and a successful DVI pipeline; texres toolchains never get
   a worker. Preserve cold rendering, coalescing and engine fallback.
-- Begin with target 0. Evaluate target 1, global maximum 2, startup timeout
-  30 s, claim deadline 3 s and ready TTL 300 s. Either count at zero
+- Begin with target 0. Evaluate target 1 with global maximum 1, and target 2
+  with maximum 2. Startup timeout 30 s, claim timeout 3 s (a floor: the
+  limit scales with the pool) and ready TTL 300 s. Either count at zero
   disables workers.
-- Speculation never blocks demand: a head that cannot start preempts an
-  unclaimed warming worker of another pool.
+- Speculation never blocks demand, of any engine: a head that cannot start
+  preempts an unclaimed warming worker it cannot take over.
+- A Plex worker holds about 0.5 GiB. Never run more than two in a test.
 - Use direct argv, pipes, private scratch directories and UTF-8 Unix files.
   Never persist environment snapshots. No new runtime dependencies.
 - Before real builds or benchmarks check `uptime`, `memory_pressure -Q`
@@ -37,10 +40,15 @@ Implement phase 1 only. Keep the batching prototype outside this change.
 
 1. A split marker or a marker after claim must deliver exactly once.
 2. A coalesced claim that loses its process must keep both waiters.
-3. Cancelling then requesting the same key must survive the old sentinel.
+3. Cancelling an undelivered claim must return the worker and its slot once;
+   cancelling a delivered one must survive the old sentinel when the same
+   key is requested again.
 4. A delayed timer after invalidation must never resurrect a worker.
-5. A closed nested input must not hide the equation's error coordinates.
-6. A stalled claimed worker must fall back cold at the claim deadline.
+5. An error outside `body.tex` must never get the equation's coordinates.
+6. An overdue worker must leave its request to a cold compile, count as no
+   failure and not be claimed again before it is ready.
+7. A failed or cancelled formula must still be followed by one refill, and
+   no requests must mean no refills.
 
 ## Files and verification
 
@@ -66,7 +74,7 @@ errors, checkdoc, then the full offline suite. Expect zero warnings and
 zero unexpected results. Review the diff and commit the task separately.
 
 ```sh
-emacs -Q -batch -L . --eval '(setq byte-compile-error-on-warn t)' \
+emacs -Q -batch -L . -L dev --eval '(setq byte-compile-error-on-warn t)' \
   -f batch-byte-compile latex-to-svg-backend-core.el \
   latex-to-svg-backend-latex.el latex-to-svg-backend-warm.el \
   latex-to-svg-backend-ratex.el latex-to-svg-backend-texres.el \
@@ -76,6 +84,9 @@ emacs -Q -batch -L . -l ert -l tests/latex-to-svg-backend-tests.el \
   -f ert-run-tests-batch-and-exit
 git diff --check
 ```
+
+`-L dev` lets the integration file `require` the benchmark, which holds the
+probe. CI's byte-compile step needs it too.
 
 Run checkdoc as `.github/workflows/ci.yml` does, with
 `latex-to-svg-backend-warm.el` in its file list. Delete the `.elc` files
@@ -87,23 +98,30 @@ afterwards. Leave out files that do not exist yet.
 Extend `dev/latex-to-svg-backend-benchmark.el` and
 `.github/workflows/ci.yml`.
 
-- [ ] Add the integration file to CI's byte-compile list. Add a step to
-  the `render` job that runs it, and `texlive-luatex` to that job's apt
-  packages (Debian needs it for `dvilualatex` and luaotfload). The Plex
-  fixture skips in CI; the base fixture must run there.
+- [ ] Add the integration file, and `-L dev`, to CI's byte-compile step. Add
+  a step to the `render` job that runs it, and `texlive-luatex` to that
+  job's apt packages (Debian needs it for `dvilualatex` and luaotfload). The
+  Plex fixture skips in CI; the base fixture must run there.
 - [ ] Add `warm-probe-pipe` to the integration suite. Start one worker
-  with the literal spec template. Require a complete token within 30 s,
-  a live blocked process and no completed DVI before release. Write
-  `$x$` with the backend marks, send one line and require exit 0,
-  readable DVI and an SVG with paths. Test EOF without a body separately.
+  with the literal spec template, the wait macro before the preamble. Require
+  a complete token within 30 s, a live blocked process and no completed DVI
+  before release. Write `$x$` with the backend marks and `\end{document}`,
+  send one line and require exit 0, readable DVI and an SVG with paths. Test
+  EOF without a body separately.
+- [ ] Add `warm-probe-babel`: the same with `\usepackage[ngerman]{babel}`,
+  whose active `"` breaks a Lua chunk written after `\begin{document}`.
+  Skip when babel-german is not installed. Add `texlive-lang-german` to the
+  CI packages so it runs there.
 - [ ] Run the integration command below with selector `warm-probe`.
   Implement `latex-to-svg-backend-benchmark-warm-probe ()` to return a
   plist with `:ready-ms`, `:rss-kib`, `:tex-ms` and `:svg-ms`. Use
   `make-process`, a deadline and `accept-process-output`. Read RSS
   for the waiting PID via `ps -o rss= -p PID` on macOS. Clean up with
   `unwind-protect`. Reuse production serialization once task 2 lands.
-- [ ] Rerun for the base and Plex preambles. Record versions, load,
-  actual command, output mode and single-worker memory in the spec.
+- [ ] Rerun for the base and Plex preambles. Compare with the spec's
+  "Measurements" (0.4 s and 166 MiB, 1.4 s and about 510 MiB) and record
+  versions, load, command and output mode there. Investigate a memory
+  difference over a quarter before going on.
   Stop if the blocking protocol or DVI check fails. Record missing
   dependencies as skips and leave defaults disabled without measurements.
 
@@ -123,23 +141,28 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 - [ ] Extend `--with-fake-processes` in the test namespace to inject filter
   chunks, capture stdin, signal send errors and advance fake timers.
   Keep synchronous deletion and allow a saved sentinel to fire twice.
+  The fake process is a vector, so stub `process-put` and `process-get` too.
   Isolate all pool tables, process maps and timers per test.
 - [ ] Add `warm-protocol-split` and `warm-protocol-timeout`. Split the marker
   at every byte. Assert zero transitions before the last newline, one
   after duplicate markers, complete preserved output and one timeout
   after 30 s without a marker. Check EOF, missing binary and failed writes.
-  Assert that a claim before readiness writes `body.tex` at once and
-  sends the line only after the marker.
+  Assert that a claim before readiness writes nothing, and that the marker
+  then writes `body.tex` and sends the line, in that order.
 - [ ] Define `--warm-worker` as a struct with pool generation, state,
   owner, process, directory, buffer, token, scan position, deadlines,
   timers and event handler. Implement `--warm-start (worker context)`,
   `--warm-filter (process chunk)`, `--warm-sentinel (process event)` and
-  idempotent `--warm-retire (worker reason)`. Use one sentinel throughout.
+  idempotent `--warm-retire (worker reason)`, which stores REASON before
+  `delete-process`. Use one sentinel throughout. Retire all workers from
+  `kill-emacs-hook`. Report each start, claim, delivery, return and
+  retirement to `--warm-event-function`.
   Install the filter at spawn and append chunks without inserting newlines.
-- [ ] Factor `--latex-body (toolchain latex)` returning a string shared
-  by both writers. Verify byte equality with the current cold body,
-  including empty prefix, trailing comment and non-ASCII input.
-  Rerun `warm-protocol` and `warm-probe` using the shared template.
+- [ ] Factor `--latex-body (toolchain latex)` returning PREFIX, LATEX, a
+  newline, SUFFIX and `\end{document}`, shared by both writers. Verify byte
+  equality with the current cold body, including empty prefix, trailing
+  comment and non-ASCII input. Rerun `warm-protocol` and `warm-probe` using
+  the shared template.
 
 ### Task 3 — Transfer slots without reordering requests
 
@@ -151,18 +174,28 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   two slots and both worker types available, assert ready wins with
   spare capacity. With one slot held by another pool's warming worker,
   assert the head retires it (youngest first), starts cold at once and
-  records no failure, retry or refill opportunity.
+  records no failure, retry or refill opportunity. Repeat with a RaTeX
+  head, which has no DISPATCH.
 - [ ] Extend `--schedule (key start &optional engine dispatch)`. Preserve
   the first three queue fields. DISPATCH supplies `:choose` taking
   FREE-P and returning nil or a pair of worker identity and prior slot
   owner (nil for ready), and `:claim` taking WORKER. START stays nullary.
   Keep worker owners unique opaque symbols so equation string comparison
   and deletion never traverse mutable worker structures.
+- [ ] Add `--preempt-function` to core, nil or a function of no arguments
+  returning non-nil when it retired one unclaimed warming worker, youngest
+  first. `--fill-slots` calls it for any head left without a slot after the
+  transfer check. The warm module sets it when it loads.
+- [ ] Add `warm-slots-return`. In `--stop`, call the process property
+  `latex-to-svg-backend-release` instead of `delete-process` when it is
+  there. The function puts the worker's owner back in place of KEY, so the
+  running count does not change, and the queue is drained once.
 - [ ] In `--fill-slots` peek before popping. Replace a warming owner in
   place or reserve a free slot. Run the selected closure through
   `--start-compile`. Add `--release-worker-slot (owner)` that never
   touches pending waiters. Guard recursive drains and expose a deferred
-  idle hook only when no queued or running foreground work remains.
+  refill hook, run only when the queue is empty and a slot is free. Running
+  requests do not hold it back.
 - [ ] Run `warm-slots` with synchronous start failure and cancellation
   from a callback. Assert maximum running count never exceeds the limit,
   final queue and running list empty and ordinary engines unchanged.
@@ -182,17 +215,30 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   declared file stamps separately. Check before refill, claim and
   delayed delivery. Test an edit to a declared file during warm-up.
   Define the five customization options in the LaTeX group: target,
-  global maximum, startup timeout, claim deadline and TTL.
+  global maximum, startup timeout, claim timeout and TTL.
+- [ ] Add `warm-pool-refill`. Assert one refill after the pool's first
+  stored SVG, after each delivery (formula stored, failed, cancelled) and
+  after a cold start in a proven pool. Assert none from an unproven pool, a
+  returned worker, a preemption or an eviction. Assert that a refill starts
+  while a request runs, and not while one is queued.
 - [ ] Implement `--warm-dispatch (context)` returning task 3's callbacks,
-  `--warm-success (context)` recording one opportunity and
-  `--warm-refill ()` draining newest first via the idle hook. Reserve both
-  limits before spawn. Do not evict a warming worker to admit a refill.
+  `--warm-prove (context)`, `--warm-want (pool)` recording one opportunity
+  and `--warm-refill ()` draining newest first via the refill hook. Count
+  every undelivered worker toward both limits and reserve them before spawn.
+  Do not evict a warming worker to admit a refill.
+- [ ] Add `warm-pool-overdue`. Keep each pool's last warm-up time and last
+  cold TeX time. Implement `--warm-limit (pool)` as the larger of the claim
+  timeout and twice the warm-up time, else twice the TeX time, capped by the
+  startup timeout and counted from the worker's start. Assert that a pool
+  with a 4 s warm-up still gives its worker to a request, and that an
+  overdue one is refused until ready.
 - [ ] Add `--warm-reset (&optional preamble)` to both format commands.
   Invalidate generations before process deletion. Trim on option changes.
-  Test global cap 2 across three pools, all warming, target greater than
-  cap, lowering either count to zero, expired TTL before its timer runs,
-  stale retry and success events after flush. Advance beyond two TTLs
-  with no requests and assert no new spawn. Run `warm-pool`.
+  Test caps 1 and 2 across three pools, all warming, target greater than
+  cap, a returned worker at the cap, lowering either count to zero, expired
+  TTL before its timer runs, stale retry and refill events after flush.
+  Advance beyond two TTLs with no requests and assert no new spawn. Run
+  `warm-pool`.
 
 ### Task 5 — Adopt TeX and preserve callbacks on every exit
 
@@ -207,25 +253,36 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   eligible cold compile starts with that snapshot, not the sentinel-time
   `exec-path` and `process-environment`; other compiles are unchanged.
   Give `--compile` optional context and worker arguments after TOOLCHAIN.
-  Call `--warm-success` only after successful storage in a live generation.
+  Record the TeX stage's time in the pool.
+  Call `--warm-prove` only after successful storage in a live generation.
   Restore the captured context in delayed continuations. Exercise a
   fallback into LaTeX, a killed requester and a cache hit.
 - [ ] Extend `--run-process-chain` with an optional fifth stage field,
   an adoption function taking the normal stage sentinel. Register the
   process under KEY at claim. Use `--warm-deliver (worker sentinel)`
-  to install the exit continuation and send after the body closes.
+  to remove the release property, write and close the body, install the exit
+  continuation and send, in that order.
   Hold synchronous exit events until send returns. Reuse stage output
   validation and ordinary conversion. No second TeX process on success.
 - [ ] Implement `--warm-fail (worker reason)` with the spec's failure
   table. Detach only the matching process. Invoke the saved cold START
   via `--start-compile` in the same slot once before delivery on failure.
-  Test two waiters, startup timeout after claim, a stall past the claim
-  deadline (cold fallback at 3 s, not 30 s), send error, exit during
-  send, missing DVI, converter failure, disk trouble and a formula fault.
+  Test two waiters, startup timeout after claim, a body that cannot be
+  written, send error, exit during send, missing DVI, converter failure,
+  disk trouble and a formula fault.
   Assert retry delays 5 and 30 s, then suppression, and no cold replay
   after delivery. Simulate a ready process exiting unused and assert
   that no refill loop starts.
-- [ ] Cancel before readiness, during send and during conversion. Reuse
+- [ ] Implement `--warm-overdue (worker)`, run by a timer set at claim. It
+  runs the cold START in the request's slot, and gives the worker a free
+  slot of its own or retires it. Assert no failure or retry, three times in
+  a row, and that both waiters are kept.
+- [ ] Cancel before readiness: assert that the worker is back in its pool
+  with its slot, that no `body.tex` exists, and that a new request claims
+  the same process. Repeat ten times and assert one TeX process in all.
+  Reset the pool, make its inputs stale or lower a limit first, and assert
+  that the worker is retired instead.
+- [ ] Cancel during send and during conversion. Reuse
   the key immediately and fire the old sentinel. Verify the replacement
   remains registered, no stale notification, no leaked scratch files,
   timers or buffers. Run `warm-adopt` and the full offline suite.
@@ -234,18 +291,25 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 
 **Files** — Modify `latex-to-svg-backend-latex.el` and both test files.
 
-- [ ] Add `warm-errors-source` with log fixtures for a closed font input,
-  an open nested input, a wrapper line within the formula's numeric
-  range, truncated text and a multiline Unicode formula. Check message,
-  line and column independently.
+- [ ] Add `warm-errors-source` with log fixtures from `-file-line-error`
+  runs: an error in LATEX, in a nested file, in `worker.tex` with a line
+  number that would fit the formula, in the marks after it, a LaTeX error
+  over several lines, "I can't write on file" with a location, truncated
+  text and a multiline Unicode formula. Check message, line and column
+  independently, and that MESSAGE holds no file name.
 - [ ] Extend `--latex-formula-error (dir latex offset &optional body-file)`.
-  Apply the source check only for warm jobs. Count prefix newlines and
-  omit uncertain locations. Run `warm-errors` and existing parser tests.
+  With BODY-FILE accept `FILE:LINE: ` as well as `! ` and follow the rules
+  of the spec's "Errors". Count prefix newlines. Leave cold parsing as it
+  is. Use the same form to classify a worker whose preamble fails before
+  the marker. Until this task lands, task 5's formula-fault test feeds a `! `
+  log. Run `warm-errors` and existing parser tests.
 - [ ] Add `warm-corpus-base` and `warm-corpus-plex` using fresh cold and
   warm caches, one job and distinct formulas. Seed the pool separately
-  and assert actual ready claims. Cover every fixture in the spec.
+  and assert actual ready claims. Cover every fixture in the spec, `ngerman`
+  and an unclosed `align` included.
   Strip only generator comments. Compare SVG content, marks, dimensions,
-  paths, metadata and diagnostics. Verify the cached result on re-query.
+  paths, metadata and diagnostics, "on input line N" without its number.
+  Verify the cached result on re-query.
 - [ ] Run the task 1 integration command with selector `warm-`. Require
   both corpora for enabling by default. Record skips and fix differences
   before release. Confirm no live test processes after teardown.
@@ -258,23 +322,30 @@ LaTeX options if measurements support enabling them.
 
 - [ ] Implement `latex-to-svg-backend-benchmark-warm (rounds jobs target)`
   returning per-workload samples. Exercise the public asynchronous API.
-  Use the spec's eight workloads, fresh caches, explicit limits and
+  Use the spec's workloads, fresh caches, explicit limits and
   bounded waits. Supply a fixed positive X-HEIGHT. In batch Emacs enable
   rendering on non-graphic displays and verify stored SVGs directly.
   Check actual image placement in a graphical Markdown buffer separately.
-  Verify counters against a scripted cold miss, ready
-  hit and cancelled transfer before collecting timings.
-- [ ] Compare targets 0, 1 and 2 at matched job counts. Begin with one
+  Count with `--warm-event-function`, and verify the
+  counts against a scripted cold miss, ready hit and returned claim before
+  collecting timings. In the editing workloads cancel each request at the
+  next edit and record, for every edit, the delay to its outcome or that of
+  a newer one.
+- [ ] Compare target 0, target 1 with maximum 1 and target 2 with maximum 2
+  at matched job counts. Begin with one
   job. Include at least 20 ready edits per configuration that supports
   them. Report sample counts, median, p95, first and last preview,
-  CPU through refill, peak aggregate RSS, misses by dispatch path,
-  discarded work and host load. Treat a timed-out run as a failure.
-- [ ] Apply the spec's release criteria: end-to-end medians for the idle
-  edit and the 250 ms editing workloads, and p95 no worse than cold for
-  opening 30 equations and for one slot with another pool warming. Do
-  not decide on ready-hit latency alone. Set the claim deadline from the
-  measured warm-up. Document DVI requirements, what phase 1 does not make
-  subsecond, startup and memory costs, observed regressions, manual invalidation,
-  disabling and the absence of batching. Keep target 0 if evidence
-  is incomplete. Run both suites with the selected defaults and repeat
-  the offline suite disabled. Review the final diff for unrelated changes.
+  share of edits shown, CPU through refill, peak aggregate RSS, misses by
+  dispatch path, discarded work and host load. Treat a timed-out run as a failure.
+- [ ] Apply the spec's release criteria with the Plex preamble: end-to-end
+  medians for the idle edit and for edits every 2 s, p95 no worse than cold
+  for opening 30 equations and for one slot with another pool warming, and
+  at most 600 MiB in waiting workers. With the base preamble require only
+  that nothing gets slower. Report the 250 ms and 1 s workloads without
+  requiring them. Do not decide on ready-hit latency alone. Document DVI
+  requirements, what phase 1 does not make subsecond, startup and memory
+  costs, observed regressions, manual invalidation, disabling and the
+  absence of batching. Next to `latex-to-svg-backend-cancel`, describe the
+  two policies of the spec's "Front ends". Keep target 0 if evidence is
+  incomplete. Run both suites with the selected defaults and repeat the
+  offline suite disabled. Review the final diff for unrelated changes.

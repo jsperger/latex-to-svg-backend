@@ -8,8 +8,8 @@ The target is a subsecond preview for an uncached edit with a worker
 already waiting. A cold start, a busy queue or a rapid series of edits
 can take longer. Phase 1 does not make every equation subsecond: the
 first equation of a pool, opening a document of new equations and edits
-faster than a warm-up plus a claim (about 1.4 s) still cost a cold
-compile or what remains of a warm-up. The README must say so.
+faster than a warm-up plus a claim (about 1.6 s with Plex) still cost a
+cold compile or what remains of a warm-up. The README must say so.
 
 1. **Phase 1** prepares a single-use process in advance. It moves work
    into idle time and may waste a warm-up if the user stops editing.
@@ -102,9 +102,48 @@ not show the latency of continuous editing, where edits may use workers up
 faster than they are replaced, nor anything about batches; see
 "Benchmarks".
 
-Not measured: the memory of a waiting worker. Its log reports 95 fonts
-using 60 MB; expect 100–150 MB per worker. Measure it first (step 1 of
-"Plan").
+Memory of one waiting worker, and its warm-up (2026-12-29, one worker at a
+time, load average 7–9):
+
+| Preamble | Ready after | Resident | macOS footprint |
+|---|---:|---:|---:|
+| base | 0.4 s | 166 MiB | 125 MB |
+| base + `unicode-math` | 0.8 s | 234 MiB | 183 MB |
+| base + `unicode-math`, Plex Sans and Plex Math | 1.4 s | 507–515 MiB | 454 MB |
+
+The font memory in TeX's log (95 fonts, 60 MB) is a small part of this.
+
+The template of "The worker" below was then run through Emacs pipes with
+the backend's own marks and `dvisvgm` flags. Eleven cases gave the SVG of a
+full compile: with the base preamble inline, display, `align`, a trailing
+`%`, a color, non-ASCII text, `ngerman` and `french`; with Plex inline,
+`align` and `ngerman`. At a load average of 15–17 the DVI came 0.02–0.07 s
+after the line was sent, and the SVG about 0.25 s after that.
+
+### Editing bursts (simulated)
+
+`latex-to-svg-frontend` requests a preview after 0.05 s without input,
+cancels the request before it, and expects failures (`:tentative`). While
+the user types, a cancelled or failing request is therefore the normal
+case, not the exception. A simulation with Plex times (warm-up 1.40 s, cold
+1.60 s, ready hit 0.23 s, 12 s of edits, median over nine nearby intervals)
+compared two refill rules, each edit cancelling the one before:
+
+| Edit every | Refill rule, target | Edits shown | Edit to a preview at least as new, median | Last edit |
+|---:|---|---:|---:|---:|
+| 0.25 s | after a success, when idle, 1 | 4% | 7.3 s | 1.61 s |
+| 0.25 s | "Refill" below, 1 | 6% | 5.3 s | 1.03 s |
+| 0.5 s | after a success, when idle, 1 | 8% | 7.0 s | 1.61 s |
+| 0.5 s | "Refill" below, 1 | 26% | 1.4 s | 1.16 s |
+| 1 s | after a success, when idle, 1 | 23% | 5.4 s | 1.61 s |
+| 1 s | "Refill" below, 1 | 67% | 0.8 s | 1.16 s |
+| 1 s | "Refill" below, 2 | 100% | 0.24 s | 0.24 s |
+| 2 s | either rule, 1 | 100% | 0.24 s | 0.24 s |
+
+Every simulated render succeeds, which favors the first rule: in real use
+that rule also gets no new worker after a formula with an error. No rule
+makes continuous typing at four edits a second live, because each edit kills
+the render of the one before. See "Front ends" for what would.
 
 ## Phase 1: warm workers
 
@@ -113,34 +152,44 @@ using 60 MB; expect 100–150 MB per worker. Measure it first (step 1 of
 A worker is one run of the TeX program in its own scratch directory (see
 `latex-to-svg-backend--scratch-dir`), started with
 
-    PROGRAM -interaction=nonstopmode -halt-on-error -jobname=equation worker.tex
+    PROGRAM -interaction=nonstopmode -halt-on-error -file-line-error -jobname=equation worker.tex
 
 and the environment of `latex-to-svg-backend--latex-environment`, as a
 compile is, with a pipe on its stdin. `-jobname=equation` keeps the names
 a compile has today: `equation.log`, `equation.dvi`, `equation.aux`.
+`-file-line-error` makes an error name its file (see "Errors").
 `worker.tex` holds
 
+    \def\latextosvgbackendwait{\directlua{io.write(string.char(10), "TOKEN", string.char(10)) io.stdout:flush() if io.read("l") == nil then os.exit(1) end}\input{body.tex}}
     PREAMBLE
     MACROS
     \begin{document}
-    \directlua{io.write(string.char(10), "TOKEN", string.char(10)) io.stdout:flush()
-               if io.read("l") == nil then os.exit(1) end}
-    \input{body.tex}
-    \end{document}
+    \latextosvgbackendwait
+
+The wait is a macro defined **before** the preamble, so its characters are
+read with their ordinary category codes. Written after
+`\begin{document}` it breaks with packages that make them active: with
+`\usepackage[ngerman]{babel}`, `"` is active and the Lua chunk is a syntax
+error, so no worker ever becomes ready.
 
 PREAMBLE and MACROS are the `:preamble` and `:macros` of
 `latex-to-svg-backend--latex-inputs`. TOKEN is the readiness marker (see
 "Ready"). Fonts that `unicode-math` and fontspec load at
 `\begin{document}` are loaded before the worker waits.
 
-At claim, write `body.tex` in the worker directory using `utf-8-unix`.
-TeX does not read it before the line is sent, so a claim of a warming
-worker need not wait for readiness to write it. Share the cold writer's
-exact concatenation `PREFIX + LATEX + "\n" + SUFFIX`. An extra blank
-line before LATEX can change TeX layout and error offsets. The newline
-after LATEX protects the marks from a trailing `%`. Close the file
-before sending `go\n` once, which happens after both readiness and
-claim. EOF must abort the worker without trying to load a missing body.
+At delivery, write `body.tex` in the worker directory using `utf-8-unix`.
+It holds the cold writer's exact concatenation, `PREFIX + LATEX + "\n" +
+SUFFIX + "\end{document}"` and a newline, shared by both. An extra blank line before
+LATEX can change TeX layout and error offsets. The newline after LATEX
+protects the marks from a trailing `%`. `\end{document}` belongs in
+`body.tex`: with it in `worker.tex`, an unclosed `align` meets the end of a
+file and reports "File ended while scanning use of \align" instead of
+"\begin{align} ... ended by \end{document}".
+
+Close the file before sending `go\n` once, which happens after both
+readiness and claim. Nothing of the equation is written before delivery, so
+until then a claimed worker can go back to its pool (see "Cancellation").
+EOF must abort the worker without trying to load a missing body.
 
 On success use the existing DVI check, `dvisvgm` flags, store, metadata,
 notification and cleanup. Each worker serves one equation and exits.
@@ -148,15 +197,16 @@ notification and cleanup. Each worker serves one equation and exits.
 ### Ready
 
 Track readiness separately from ownership. The startup timer runs until
-the complete marker arrives, even after a claim; a claim also sets the
-shorter claim deadline (see "Startup timeout" below).
+the complete marker arrives, even after a claim. A worker is
+**undelivered** until delivery starts, that is, until its `body.tex` is
+written.
 
 | State | Slot owner | Event and next state |
 |---|---|---|
 | Warming | Worker | Marker → ready, claim → claimed and warming |
 | Ready | None | Claim → delivering |
-| Claimed and warming | Equation | Marker → delivering, never release the slot here |
-| Delivering | Equation | Install the chain and send the line → running |
+| Claimed and warming | Equation | Marker → delivering, never release the slot here. Cancel → warming, the slot back to the worker in place. Overdue → see "Claim deadline" |
+| Delivering | Equation | Write the body, install the chain, send the line → running |
 | Running | Equation | TeX exits → existing conversion or failure path |
 | Retired | None for this worker | Ignore late events |
 
@@ -184,13 +234,22 @@ idle TTL starts on entry to ready.
   killed and handled as a transient failure (see "Failures"). It is
   separate from the idle TTL.
 - **Claim deadline.** A claimed warming worker has a request waiting, and
-  30 s is far worse than a cold compile (1.2 s). A claim therefore sets a
-  deadline of `latex-to-svg-backend-warm-worker-claim-timeout` seconds
-  (default 3, to be revised to about twice the measured warm-up). A
-  worker not ready by then takes the failed-claim path of "Failures": it
-  is retired as a transient failure and the request runs its cold START
-  in the same slot. A stalled worker thus costs the request at most the
-  claim deadline plus a cold compile.
+  30 s is far worse than a cold compile. A fixed limit does not work
+  either: a preamble that takes 4 s to load would miss a 3 s limit every
+  time and pay for both. So the limit scales with the pool. A warming worker
+  is **overdue** once it is older, counted from its start, than
+
+      max(latex-to-svg-backend-warm-worker-claim-timeout, 2 × ESTIMATE)
+
+  and never later than the startup timeout. The option defaults to 3 s.
+  ESTIMATE is the pool's last warm-up time, or the TeX time of its last
+  cold compile while no worker has been ready yet; a proven pool always has
+  one. An overdue worker cannot be claimed until it is ready. When a claimed
+  worker becomes overdue, its request runs its cold START in the slot it
+  holds. The worker goes on warming if another slot is free, and is retired
+  otherwise. Neither counts as a failure: only the startup timeout says a
+  worker is stuck. A request thus waits at most the limit plus a cold
+  compile, and one stuck worker delays no later request again.
 - **Exit races.** A single owner handles exit throughout startup and
   delivery. Check `process-live-p`, install the adopted stage's completion
   handler before sending, and catch send errors. Defer an exit observed
@@ -213,16 +272,21 @@ the request would hold a second one. So workers enter the scheduler:
   slot, under its equation key, as any compile does.
 - **FIFO dispatch.** Examine only the head, even when all slots are busy.
   With a free slot prefer a matching ready worker, then the oldest matching
-  warming worker, then cold. At capacity transfer a matching warming
-  worker's slot if possible. Otherwise wait. Replace its owner in place
-  before calling START. Transfer never adds a slot. A nonmatching head
-  blocks later claims until it starts.
+  warming worker that is not overdue, then cold. At capacity transfer the
+  slot of such a warming worker if possible. Otherwise wait. Replace its
+  owner in place before calling START. Transfer never adds a slot. A
+  nonmatching head blocks later claims until it starts.
 - **Speculation never blocks demand.** When the head cannot start
   because every slot is busy, and a slot is held by an unclaimed warming
-  worker of another pool, retire that worker (reason `preempted`: no
-  failure, no retry, no refill opportunity) and give its slot to the
+  worker the head cannot take over, retire that worker (reason `preempted`:
+  no failure, no retry, no refill opportunity) and give its slot to the
   head. Retire the youngest such worker first, since it has done the
-  least work. This matters only with few slots; with the default
+  least work. This holds for **every** head: a RaTeX, texres or pdfTeX
+  request has no dispatch callbacks, and must not wait behind a LuaTeX
+  warm-up. So core calls a hook of its own,
+  `latex-to-svg-backend--preempt-function`, nil or a function of no
+  arguments that retires one such worker and returns non-nil when it did.
+  This matters only with few slots; with the default
   `latex-to-svg-backend-jobs` it is rare.
 - **Queue data.** Extend `--schedule`'s existing `(key start engine)` job
   with optional dispatch information from `--enqueue`. Keep zero-argument
@@ -238,32 +302,58 @@ the request would hold a second one. So workers enter the scheduler:
 
 With one slot, a matching warm-up transfers immediately. A ready worker
 waits behind a running compile. Five requests from an empty pool run cold
-in order. A warm-up for another pool is preempted, so the request starts
-cold at once.
+in order. A warm-up for another pool, or for a request of another engine,
+is preempted, so the request starts at once.
 
 ### Refill
 
 `latex-to-svg-backend-warm-workers` is the per-pool target (candidate 1,
-0 disables). The first uncached request compiles cold. Successful storage
-of a cold or warm SVG records one refill opportunity for that pool.
-Coalesce repeated successes. Defer the drain to the next event-loop turn
-so a synchronous burst can finish enqueueing. Start refills only when no
-request is queued or running, subject to slots and the global cap.
-Recheck demand before each start. Already warming workers may finish or
-be claimed during a burst.
+0 disables). The first uncached request compiles cold. A pool is **proven**
+once one of its SVGs, cold or warm, has been stored: only then is this
+preamble known to give a usable DVI. Refill follows the use of a worker, not
+the outcome of a render. An opportunity is recorded when
 
-Process opportunities newest first. Count ready and unclaimed warming
-workers toward the target. Keep outstanding demand while waiting for a
-slot, consume it once the target is met, and drop it if blocked by the
+- the pool becomes proven;
+- a worker of the pool is delivered, whether the formula then succeeds,
+  fails or is cancelled;
+- a request of a proven pool starts cold, except as the fallback of a
+  failed claim, whose retry "Failures" governs.
+
+A success-only rule leaves a user who types without a worker: a half-typed
+formula fails, or is cancelled, and the next edit is cold.
+
+Coalesce repeated opportunities. Defer the drain to the next event-loop turn
+so a synchronous burst can finish enqueueing. Start a refill only when the
+queue is empty and a slot is free; running requests do not block it, and a
+later request can preempt it. Recheck before each start.
+
+Process opportunities newest first. Count every undelivered worker, claimed
+or not, toward the target and the global cap, so a worker returned by a
+cancellation never makes one too many. Keep outstanding demand while waiting
+for a slot, consume it once the target is met, and drop it if blocked by the
 global cap with no eligible victim. A completed refill, eviction, TTL,
-cancellation or flush creates no opportunity. Only the bounded retries
-below can restart a failed refill without another successful render.
+preemption, return or flush creates no opportunity. Each request thus pays
+for at most one refill, and with no requests nothing starts. Only the
+bounded retries below can restart a failed refill without another request.
 Drop empty pools with no outstanding work, retry or failure mark.
 This prevents an expired pool from recreating itself indefinitely.
 
-A cancelled claim consumes a worker. A later edit may compile cold.
-Compare targets 0, 1 and 2 under repeated cancellation before selecting
-the shipping default.
+Compare target 1 with cap 1, and target 2 with cap 2, under repeated
+cancellation before selecting the shipping default.
+
+### Front ends
+
+The backend cannot make fast typing live on its own: it does as it is told
+when an edit cancels a render that needs 0.1 s more. Overleaf's editor never
+stops a compile for an automatic one. It lets it finish, and then compiles
+the newest text only. In the simulation above, at four edits a second and
+target 1, that policy showed 22% of the edits instead of 6%, and the longest
+wait for a newer preview fell from 11 s to 2.8 s. The last edit took 2.4 s
+instead of 1.0 s, since it waits for the render before it. A front end can
+choose it today: keep the running request, remember only the newest text,
+and request that from the callback. This is a change to
+`latex-to-svg-frontend`, not to this backend, and phase 1 does not depend on
+it. Describe the choice in the README next to `latex-to-svg-backend-cancel`.
 
 ### Pools and memory
 
@@ -284,15 +374,15 @@ refill and adoption. Skip warming when the executable cannot be resolved.
 
 For LuaTeX, `--toolchain-stamp` with a nil format stamp tracks **only the
 binary**. Compare it with `--format-fresh-p` without package arguments.
-Check both sets of declared file stamps separately before refill and
-claim. Retire stale workers and suppress stale refills. Keep the existing
-cold request semantics. Recheck freshness at delivery for a worker
-claimed during startup. If stale, use the same cold handoff as a failed
-claim without charging a retry to the pool. Undeclared inputs, font
-updates and distribution changes that leave the binary untouched (a
-`tlmgr update`, say) require manual invalidation; the TTL bounds how long
-a worker can outlive them.
-Changing worker eligibility must never change the persistent SVG key.
+Check both sets of declared file stamps separately before refill and claim,
+and before a cancelled claim returns its worker. Retire stale workers and
+suppress stale refills. Keep the existing cold request semantics. Recheck
+freshness at delivery for a worker claimed during startup. If stale, use the
+same cold handoff as a failed claim without charging a retry to the pool.
+Undeclared inputs, font updates and distribution changes that leave the
+binary untouched (a `tlmgr update`, say) require manual invalidation; the
+TTL bounds how long a worker can outlive them. Changing worker eligibility
+must never change the persistent SVG key.
 
 - **No buffer owns a pool.** Buffers whose inputs are equal share their
   pool; a buffer closing or changing its macros does not kill it, since
@@ -305,17 +395,17 @@ Changing worker eligibility must never change the persistent SVG key.
 - **Global bound.** Distinct macros in several buffers make several pools,
   so a per-pool target alone does not bound memory:
 
-  | Pools | Idle memory (100–150 MB per worker, unmeasured) |
-  |---:|---:|
-  | 1 | 100–150 MB |
-  | 5 | 500–750 MB |
-  | 10 | 1–1.5 GB |
+  | Waiting workers | Base | `unicode-math` | Plex |
+  |---:|---:|---:|---:|
+  | 1 | 166 MiB | 234 MiB | 0.5 GiB |
+  | 2 | 0.3 GiB | 0.5 GiB | 1 GiB |
+  | 5 | 0.8 GiB | 1.1 GiB | 2.5 GiB |
 
-  `latex-to-svg-backend-warm-workers-max` (candidate 2) caps all
-  unclaimed warming and ready processes. Claimed processes count against
-  `latex-to-svg-backend-jobs`. Reserve capacity before spawning. At the
+  `latex-to-svg-backend-warm-workers-max` (candidate 1) caps all
+  undelivered workers. Reserve capacity before spawning. At the
   cap evict only a ready worker of an older, different pool, oldest first.
-  If all are warming or none qualifies, skip this refill.
+  If all are warming or claimed, or none qualifies, skip this refill. With
+  a cap of 1, switching between two preambles moves the one worker.
 - **TTL.** Kill a ready worker after
   `latex-to-svg-backend-warm-worker-ttl` seconds (default 300). Check its
   deadline at claim too, since Emacs can delay a timer.
@@ -326,6 +416,11 @@ Changing worker eligibility must never change the persistent SVG key.
   their slots. Claimed jobs finish. Invalidate the old pool generation
   before deleting processes so late events and in-flight completions
   cannot recreate it. Start workers with `:noquery t`.
+- **Exit.** With a worker always waiting, quitting Emacs would leave its
+  scratch directory behind every time, until the daily cleanup. A function
+  on `kill-emacs-hook` retires every worker. After a crash the pipe closes,
+  the worker exits, and `latex-to-svg-backend--gc-scratch` deletes the
+  directory as it does today.
 - **Settings.** Treat limits as session options. At the next scheduler
   pass reconcile lowered limits, trimming ready then warming workers in
   recency order. Either count at zero disables speculation and cancels
@@ -338,14 +433,15 @@ memory per pool generation. Limit each pool to one pending retry timer.
 
 | Event | Action |
 |---|---|
-| Nonzero normal exit before the marker with a formula fault in `equation.log` | Disable this pool for the session. Reuse the existing fault classifier, including its disk-error exclusion. |
-| Spawn error, unexpected startup exit (including status zero), startup signal, startup timeout, claim deadline or failed handoff | Stop and clean up. Retry after 5 s, then 30 s. Disable on the third consecutive failure. |
-| Cancellation, expiration, eviction, preemption, disable or reset | Retire without failure or retry. |
+| Nonzero normal exit before the marker with a formula fault in `equation.log` | Disable this pool for the session. Reuse the fault classifier as "Errors" extends it, since a worker's log has the `FILE:LINE:` form, including its disk-error exclusion. |
+| Spawn error, unexpected startup exit (including status zero), startup signal, startup timeout or failed handoff (including a body that cannot be written) | Stop and clean up. Retry after 5 s, then 30 s. Disable on the third consecutive failure. |
+| Expiration, eviction, preemption, overdue without a free slot, disable or reset | Retire without failure or retry. |
+| Cancellation of an undelivered claim | Return the worker to its pool (see "Cancellation"). |
 | Confirmed delivery | Use the normal chain outcome, including errors, missing DVI and converter failures. |
 
 During backoff or suppression retire other unclaimed workers, discard
 refill opportunities and serve requests cold. Ignore stale retry timers.
-A retry becomes one idle refill opportunity. A completed readiness
+A retry becomes one refill opportunity. A completed readiness
 handshake resets startup failures. An unexpected exit while ready
 retires the worker without automatic refill, so a program that repeatedly
 prints the marker and exits cannot loop. Count repeated delivery failures
@@ -360,30 +456,52 @@ during this switch. Check ownership by process identity before detaching.
 A cancelled or superseded claim cannot retry. Only the final chain may
 store a result, notify waiters or record a formula failure.
 
-Retirement is idempotent. Mark terminal and cancel timers before
-`delete-process`, which can run the sentinel synchronously. Release only
+Retirement is idempotent. Store its reason, mark terminal and cancel
+timers before `delete-process`, which can run the sentinel synchronously:
+an intended kill must never read as a crash. A directory whose TeX was
+killed, or got its line, is never used again. Release only
 the slot owned by this worker. Dispose of its buffer and directory once,
 including partial startup and write failures. After handoff the existing
 chain owns cleanup.
 
 ### Errors
 
-Reuse `--latex-formula-error` with OFFSET equal to the newline count
-of PREFIX. For warm input, accept coordinates only if the first error
-belongs to `body.tex` and the adjusted line lies inside LATEX. Account
-for nested file opens **and closes** before the error. A font definition
-file can open and close before an undefined command on the same line.
-When the source is ambiguous, in a nested file, or back in `worker.tex`
-at `\end{document}`, preserve the message and omit both coordinates.
-Keep cold parsing unchanged.
+With `-file-line-error` TeX writes `./body.tex:4: Undefined control
+sequence.` where it wrote `! Undefined control sequence.`, and names the
+innermost open file (`./nest.tex:2:`). No tracking of the files opened and
+closed in the log is needed. Reuse `--latex-formula-error` with OFFSET equal
+to the newline count of PREFIX, and for a warm job:
+
+- accept as the first error either `! ` or `FILE:LINE: ` at the start of a
+  line, FILE ending in an extension, and leave the location out of MESSAGE.
+  Apply the disk-error exclusion ("I can't write on file") after that;
+- give LINE only when FILE is `./body.tex` and the line less OFFSET lies
+  inside LATEX. An error in another file, in `worker.tex`, or in the marks
+  and `\end{document}` after LATEX has neither coordinate;
+- take COLUMN from the `l.N` line as today, only when N is that same line.
+
+Messages then match those of a cold compile, except for line numbers TeX
+puts in the text ("on input line 6"). Keep cold parsing unchanged.
 
 ### Cancellation
 
 `latex-to-svg-backend--stop` kills the process of a compile under its key.
-A claimed worker is that process even before readiness. Cancellation
-removes its registration before deletion and releases the equation slot
-once via `latex-to-svg-backend--compile-done`. Unclaimed workers survive. A
-request cancelled while it is queued never claims a worker.
+A claimed worker is that process even before readiness. What happens
+depends on delivery:
+
+- **Undelivered.** The worker has read nothing of the equation. Return it to
+  its pool: put the worker back in the slot in place of the key, unregister
+  the process, and drain the queue. An edit every half second then keeps
+  one warm-up going instead of killing one each time. Retire it instead when
+  its pool was reset, its inputs are stale or a limit was lowered.
+- **Delivered**, from the start of delivery on. Kill it, as today, and
+  release the equation slot once via `latex-to-svg-backend--compile-done`.
+
+Core knows nothing of workers, so the warm module puts a function on the
+process at claim, as the process property `latex-to-svg-backend-release`,
+and removes it at delivery. `--stop` calls it instead of `delete-process`
+when it is there. Unclaimed workers survive. A request cancelled while it is
+queued never claims a worker.
 
 ### Code
 
@@ -392,12 +510,17 @@ request cancelled while it is queued never claims a worker.
   filter, the timers, eviction, failures.
 - `latex-to-svg-backend-core.el`: owners in `--running`; `--fill-slots`
   uses optional dispatch callbacks supplied by the LaTeX engine and
-  performs the slot transfer; an idle hook from which refills start.
+  performs the slot transfer; the preemption hook; the release property
+  in `--stop`; a hook run when the queue is empty and a slot is free, from
+  which refills start.
 - `latex-to-svg-backend--run-process-chain` starts each stage itself. The
   TeX stage of a warm compile is a process already running: add a stage
   form that adopts a running process (wait for its exit, check its output
   file). Share exit checks, logging and DONE with ordinary stages.
   Keep a single sentinel that delegates after handoff.
+- `latex-to-svg-backend--warm-event-function`, nil or an internal function
+  called with each start, claim, delivery, return and retirement and its
+  reason. The benchmark counts with it. It never gets environment values.
 - `latex-to-svg-backend--compile` writes `body.tex` instead of
   `equation.tex` for a warm compile and computes OFFSET from PREFIX alone.
 - Only for LuaTeX (`latex-to-svg-backend--luatex-p`): `\directlua` is
@@ -416,9 +539,15 @@ ERT, with `latex-to-svg-backend-tests--with-fake-processes`:
 - readiness: a marker split over two chunks is found; the preamble
   printing `L2S-READY` without the token does not count; a marker without
   its newline is not yet ready; the startup timeout kills the worker; a
-  claimed worker that stalls falls back cold at the claim deadline;
-- preemption: with one slot, a request of another pool retires a
-  warming worker and starts cold at once, with no failure recorded;
+  claimed worker that becomes overdue leaves its request to a cold compile,
+  records no failure, and cannot be claimed again until ready; the limit
+  follows a slow pool's estimate;
+- preemption: with one slot, a request of another pool, and a RaTeX
+  request, retire a warming worker and start at once, with no failure
+  recorded;
+- refill: a delivered formula that fails, and one cancelled after
+  delivery, are each followed by one refill; an unproven pool gets none;
+  a refill starts while a request runs, and not while one is queued;
 - a worker that exits between being chosen and being sent the line: the
   request compiles cold;
 - a request claims a ready worker: `body.tex` holds PREFIX, LATEX and
@@ -430,11 +559,13 @@ ERT, with `latex-to-svg-backend-tests--with-fake-processes`:
 - pools: two buffers with equal inputs share a pool; closing one keeps it;
   a changed binary stamp or declared file stamp retires its workers; a
   texres toolchain never gets a worker; the global maximum evicts the
-  least-recently-used pool's ready worker and never a claimed one; the TTL;
+  least-recently-used pool's ready worker and never a claimed one; the
+  TTL; quitting Emacs deletes the scratch directories;
 - errors: an error in LATEX gets the LINE and COLUMN of today; an error at
   `\end{document}` gets none;
-- cancellation: a claimed worker is killed and its slot freed once; a
-  waiting worker stays;
+- cancellation: an undelivered worker returns to its pool with its slot,
+  and the next request claims it; a delivered one is killed and its slot
+  freed once; a waiting worker stays;
 - with `latex-to-svg-backend-warm-workers` 0, or a non-LuaTeX program,
   nothing changes.
 
@@ -442,7 +573,9 @@ End to end, require `dvilualatex` and `dvisvgm`: the SVGs of a corpus (inline,
 display, `align`, a numbered equation, a colored one) through a warm
 worker equal those of full compiles after stripping only generator header
 comments. Compare metadata, baseline, x-height, dimensions and paths.
-Include trailing comments, Unicode, multiline errors and a nested input.
+Include trailing comments, Unicode, `ngerman` and `french` babel, multiline
+errors, an unclosed environment and a nested input. Compare error messages
+after replacing the numbers of "on input line N".
 Run base and Plex fixtures separately and report missing dependencies.
 
 ### Benchmarks
@@ -462,12 +595,20 @@ preamble, fonts and converter. Record sample counts and tool versions.
 |---|---|
 | First equation after starting Emacs | cold latency |
 | One edit after 60 s idle | warm latency |
-| Edits every 250 ms for 10 s | latency of the latest valid preview |
+| Edits every 2 s for 20 s, one in four with an error | delay to a preview at least as new |
+| Edits every 250 ms and every 1 s for 10 s | the same, reported only |
 | Opening 30 new equations | first preview, total time |
 | Opening 100 new equations | throughput, peak memory |
 | Editing while a burst runs | cancellation and replacement latency |
 | One slot, another pool warming | delay to first preview |
 | A document with invalid equations | recovery time, unaffected previews |
+
+In the editing workloads each edit cancels the one before, as
+`latex-to-svg-frontend` does. Latency over the finished renders alone
+misleads: when 2 of 41 edits are shown, their median can look good. So
+measure, for **every** edit, the delay until its outcome or that of a newer
+edit arrives, and report with it the share of edits that got an outcome and
+the delay of the last one.
 
 Run on an otherwise idle machine and note its load with each result.
 
@@ -506,9 +647,9 @@ of that is the first requirement.
 
 ### Requirements before building
 
-1. **Scheduling.** A batch is formed in `--fill-slots`, from queued
-   requests of one pool, before they get individual slots; the batch
-   holds exactly one slot for all its members. Since refill is idle-only
+1. **Scheduling.** A batch is formed in `--fill-slots`, from queued requests
+   of one pool, before they get individual slots; the batch holds exactly
+   one slot for all its members. Since refill waits for an empty queue
    (phase 1), a burst may find no ready worker: phase 2 must say where the
    batch's worker comes from, most simply a worker started for the batch
    (one warm-up shared by N equations instead of N cold compiles).
@@ -547,8 +688,9 @@ of that is the first requirement.
    batches only when equations do not depend on each other's state beyond
    the counters the frontend sets. Whether the backend can enforce more
    (reset every LaTeX counter between pages, say) is open.
-5. **Errors.** `-halt-on-error` stays; the `L2S-BEGIN N` before the first
-   `! ` line names the failed member. Members before it are kept (if the
+5. **Errors.** `-halt-on-error` stays. Put each member in a file of its
+   own, `eq-N.tex`, so `-file-line-error` names the failed member; the
+   `L2S-BEGIN N` before the error must agree. Members before it are kept (if the
    corpus confirms the DVI is readable after the fatal error); the failed
    one is queued again alone, so its error is recorded exactly as a single
    compile records it. Requeue later members. If markers, page count,
@@ -563,20 +705,62 @@ of that is the first requirement.
 
 ## Plan
 
-1. Measure resident memory and readiness through Emacs pipes with Plex.
+1. Memory and readiness are measured (see "Measurements"). Repeat them from
+   the probe of the implementation plan.
 2. Follow the [phase 1 implementation plan](../docs/superpowers/plans/2026-12-29-lualatex-warm-workers.md).
    Start disabled. Require passing lifecycle tests and corpus equivalence
-   before release. A ready hit is about 0.23 s by construction, so its
+   before release. A ready hit is about 0.3 s by construction, so its
    latency decides nothing. Enable by default only if, end to end through
-   Emacs, the median latency of "one edit after 60 s idle" and of the
-   latest valid preview in "edits every 250 ms" is below one second and
-   better than cold, and the p95 of "opening 30 new equations" and "one
-   slot, another pool warming" is no worse than cold. Document measured
+   Emacs with the Plex preamble:
+   - the median of "one edit after 60 s idle" and of "edits every 2 s" is
+     below one second and better than cold;
+   - the p95 of "opening 30 new equations" and "one slot, another pool
+     warming" is no worse than cold;
+   - the waiting workers of the chosen defaults hold at most 600 MiB.
+
+   With the base preamble, whose cold compile already takes about 0.5 s,
+   require only that nothing gets slower. Edits every 250 ms and every 1 s
+   are reported, not required: see "Editing bursts". Document measured
    memory, cancellation and burst costs. Otherwise retain opt-in.
 3. Prototype phase 2 separately. Resolve all six requirements before
    proposing production changes. Keep batching disabled by default.
 
 The lua-uni-algos report is independent of this work.
+
+## Ideas from Overleaf and Apheleia
+
+Read on 2026-12-29: [Overleaf](https://github.com/overleaf/overleaf) at
+`e039ad2` (its compile service, `services/clsi`, and the editor's
+`compiler.ts`) and [Apheleia](https://github.com/radian-software/apheleia)
+at `3a83764`. The ideas are used, not the code: Overleaf is under the AGPL.
+
+| Idea | Where it is from | Here |
+|---|---|---|
+| Never stop a compile for an automatic one; then compile only the newest text | Overleaf, `compiler.ts` | "Front ends" |
+| Time limits that scale with the measured compile, with a floor and a cap | Overleaf, `getMaxOverhead` | "Claim deadline" |
+| After a failure of the fast path, take the full path | Overleaf turns incremental compiles off after a server error | Cold fallback, in "Failures" |
+| Discard the directory of a killed or timed-out compile | Overleaf, `doCompile` | "Failures" |
+| Mark an intended kill before making it | Overleaf, `killedPids`; Apheleia, `:interrupted` | Retirement reasons |
+| Keep per-request state in a closure, never in a global | Apheleia, issue 226 | The enqueue snapshot |
+| Clean up on every exit path through one `ensure` function | Apheleia | Idempotent retirement |
+| A hook that reports how each process ended | Apheleia, `apheleia-formatter-exited-hook` | `--warm-event-function` |
+| `-file-line-error` | Overleaf, as an option | "Errors" |
+
+Looked at and left out:
+
+- **Batching.** Neither has anything like phase 2. Overleaf compiles a whole
+  document in one run, and its editor's waiting (2.5 s after an edit, at
+  most 5 s) groups edits, not equations. That delay is far too long here.
+- **Caching.** Overleaf caches PDF pieces by the hash of their content and
+  keeps the last two outputs. The cache here is already keyed by content
+  and each SVG is one equation, so there is nothing to split.
+- **Reusing the compile directory and its `.aux`.** This speeds up repeated
+  runs of one document. An equation needs one run, and a clean directory
+  keeps it independent.
+- **Rate limits and refusing work when busy.** These protect a shared
+  server. The slots and the cap do that here.
+- **Interrupting politely** (Apheleia sends SIGINT and waits 0.1 s). That
+  blocks Emacs, and a killed TeX leaves only a directory to delete.
 
 ## Not pursued
 
