@@ -4461,8 +4461,6 @@ OUTPUT dump.fmt\n" root base sty outside)))
       (should (equal (mapcar (lambda (o) (plist-get o :engine)) outcomes)
                      '(latex))))))
 
-
-
 (defmacro latex-to-svg-backend-tests--with-workers (&rest body)
   (declare (indent 0) (debug t))
   `(latex-to-svg-backend-tests--with-fake-processes
@@ -4562,8 +4560,6 @@ OUTPUT dump.fmt\n" root base sty outside)))
      (latex-to-svg-backend--warm-shutdown)
      (should-not (file-directory-p (latex-to-svg-backend--ww-dir b))))))
 
-
-
 (ert-deftest warm-slots-fifo ()
   (latex-to-svg-backend-tests--with-workers
    (let ((latex-to-svg-backend-jobs 1) (latex-to-svg-backend--running (list "busy")) started)
@@ -4636,8 +4632,6 @@ OUTPUT dump.fmt\n" root base sty outside)))
      (should (equal called '("next")))
      (latex-to-svg-backend--compile-done "next")
      (should-not (or latex-to-svg-backend--queue latex-to-svg-backend--running)))))
-
-
 
 (defun latex-to-svg-backend-tests--context (&optional preamble)
   (let ((inputs (latex-to-svg-backend--latex-inputs)))
@@ -4759,8 +4753,6 @@ OUTPUT dump.fmt\n" root base sty outside)))
      (cl-incf l2s-clock 301)
      (should-not (latex-to-svg-backend--warm-choose pool t))
      (should-not latex-to-svg-backend--warm-workers))))
-
-
 
 (defmacro latex-to-svg-backend-tests--seeded (&rest body)
   (declare (indent 0) (debug t))
@@ -4949,8 +4941,6 @@ OUTPUT dump.fmt\n" root base sty outside)))
    (latex-to-svg-backend-tests--succeed-latex proc (lambda () (car l2s-test-processes)))
    (should (equal outcomes '(("$x$"))))))
 
-
-
 (ert-deftest warm-adopt-refill-cancelled-send ()
   (latex-to-svg-backend-tests--seeded
     (let ((cb (request "x")))
@@ -4995,8 +4985,6 @@ OUTPUT dump.fmt\n" root base sty outside)))
       (advance 60)
       (should-not (or latex-to-svg-backend--warm-workers latex-to-svg-backend--running latex-to-svg-backend--warm-pools)))))
 
-
-
 (ert-deftest warm-errors-source ()
   (latex-to-svg-backend-tests--with-workers
    (let ((body "./l2s-body-abc.tex"))
@@ -5026,6 +5014,83 @@ OUTPUT dump.fmt\n" root base sty outside)))
      (latex-to-svg-backend-tests--finish-fake-process proc 1)
      (should (eq bad (latex-to-svg-backend--pool-disabled pool)))
      (should (eq bad (null (latex-to-svg-backend--pool-retry pool)))))))
+
+(ert-deftest warm-benchmark-retries ()
+  (latex-to-svg-backend-tests--seeded
+   (let* (retries
+          (latex-to-svg-backend--warm-event-function (lambda (kind _id why)
+                                                       (when (eq kind 'retry) (push why retries)))))
+     (latex-to-svg-backend-tests--finish-fake-process proc 1)
+     (should-not retries)
+     (advance 5)
+     (should (equal retries '(1)))
+     (latex-to-svg-backend-tests--finish-fake-process (car l2s-test-processes) 1)
+     (advance 30)
+     (should (equal retries '(2 1)))
+     (latex-to-svg-backend-tests--finish-fake-process (car l2s-test-processes) 1)
+     (advance 60)
+     (should (equal retries '(2 1))))))
+
+(ert-deftest warm-pool-two-slots ()
+  (latex-to-svg-backend-tests--with-workers
+    (setq latex-to-svg-backend-jobs 2 latex-to-svg-backend-warm-workers 3 latex-to-svg-backend-warm-workers-max 2)
+    (let ((pool (latex-to-svg-backend-tests--context)))
+      (latex-to-svg-backend--warm-prove pool)
+      (advance 0)
+      (let ((older (car latex-to-svg-backend--warm-workers)))
+        (advance 1)
+        (latex-to-svg-backend--warm-want pool)
+        (advance 0)
+        (let ((younger (car latex-to-svg-backend--warm-workers)))
+          (should-not (eq older younger))
+          (should (eq (car (latex-to-svg-backend--warm-choose pool nil)) older))
+          (latex-to-svg-backend--schedule "ratex" #'ignore 'ratex)
+          (should (eq 'preempted (latex-to-svg-backend--ww-reason younger)))
+          (should (eq 'warming (latex-to-svg-backend--ww-state older)))
+          (latex-to-svg-backend--compile-done "ratex")
+          (latex-to-svg-backend-tests--ready older)
+          (latex-to-svg-backend--warm-want pool)
+          (advance 0)
+          (should (eq older (car (latex-to-svg-backend--warm-choose pool t))))
+          (should (eq (car latex-to-svg-backend--warm-workers) (car (latex-to-svg-backend--warm-choose pool nil))))
+          (latex-to-svg-backend--warm-want pool)
+          (advance 0)
+          (should (= 2 (length latex-to-svg-backend--warm-workers)))
+          (latex-to-svg-backend--warm-reset)
+          (should-not (or latex-to-svg-backend--warm-workers latex-to-svg-backend--running l2s-timers)))))))
+
+(ert-deftest warm-adopt-send-suppression ()
+  (latex-to-svg-backend-tests--seeded
+    (setq l2s-send (lambda (&rest _) (error "Send failed")))
+    (dolist (delay '(5 30 60))
+      (let ((worker (car latex-to-svg-backend--warm-workers)))
+        (latex-to-svg-backend-tests--ready worker)
+        (request (number-to-string delay))
+        (finish)
+        (advance delay)))
+    (should (= 3 (length outcomes)))
+    (should (latex-to-svg-backend--pool-disabled pool))
+    (should-not latex-to-svg-backend--warm-workers)
+    (let ((latex-to-svg-backend-preamble-packages "% new"))
+      (request "$y$") (finish) (advance 0)
+      (should (= 1 (length latex-to-svg-backend--warm-workers))))))
+
+(ert-deftest warm-adopt-log-fallback ()
+  (latex-to-svg-backend-tests--seeded
+    (latex-to-svg-backend-tests--ready w)
+    (request "x" :tentative t :fallback 'ratex)
+    (request "x" :tentative t :quiet t)
+    (latex-to-svg-backend--warm-write (expand-file-name "equation.log" dir) "! Bad input\n")
+    (cl-letf (((symbol-function 'latex-to-svg-backend--log-file)
+               (lambda (_) (signal 'file-error nil))))
+      (latex-to-svg-backend-tests--finish-fake-process proc 1))
+    (should-not (latex-to-svg-backend--sidecar (latex-to-svg-backend--cache-key "x")))
+    (should (= 1 (length outcomes)))
+    (should (eq 'formula (plist-get (cdar outcomes) :kind)))
+    (should (equal (car (process-get (car l2s-test-processes) :command)) "ratex-direct"))
+    (latex-to-svg-backend-tests--fail-ratex (car l2s-test-processes))
+    (should (= 2 (length outcomes)))
+    (should (eq 'ratex (plist-get (cdar outcomes) :engine)))))
 
 (provide 'latex-to-svg-backend-tests)
 

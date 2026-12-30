@@ -1,8 +1,8 @@
-# Warm workers for LuaTeX (design, not built)
+# Warm workers for LuaTeX (phase 1 implemented)
 
 [Implementation plan](../docs/superpowers/plans/2026-12-29-lualatex-warm-workers.md)
 
-The LaTeX engine compiles the full preamble on each LuaTeX cache miss
+With warming disabled the LaTeX engine compiles the full preamble on each LuaTeX cache miss
 (commit `2f879d9`). With Plex fonts the measured TeX run took 1.22 s.
 The target is a subsecond preview for an uncached edit with a worker
 already waiting. A cold start, a busy queue or a rapid series of edits
@@ -119,7 +119,6 @@ full compile: with the base preamble inline, display, `align`, a trailing
 `%`, a color, non-ASCII text, `ngerman` and `french`; with Plex inline,
 `align` and `ngerman`. At a load average of 15–17 the DVI came 0.02–0.07 s
 after the line was sent, and the SVG about 0.25 s after that.
-
 
 ### Pipe probe (2026-12-30)
 
@@ -676,6 +675,151 @@ edit arrives, and report with it the share of edits that got an outcome and
 the delay of the last one.
 
 Run on an otherwise idle machine and note its load with each result.
+
+### Phase 1 benchmark results (2026-12-30)
+
+One serial run of each workload per configuration on the same shared
+Mac as the pipe probe. Emacs 32.0.50, LuaTeX 1.24.0 in DVI mode and
+dvisvgm 3.6. Each configuration ran in a fresh batch Emacs with one
+compile slot and equal target and global maximum. Each workload started
+with a new backend cache. The base preamble and the Plex extension are
+the fixtures above. Repeat with a different target and preamble as needed.
+
+```sh
+emacs -Q -batch -L . -L dev -l dev/latex-to-svg-backend-benchmark.el \
+  --eval '(prin1 (latex-to-svg-backend-benchmark-warm 1 1 1))'
+```
+
+For Plex, load `tests/latex-to-svg-backend-warm-integration.el` instead
+of the benchmark file and bind `latex-to-svg-backend-preamble-packages`
+to `latex-to-svg-backend-tests--plex` around the call.
+
+**Default decision.** Keep the target at zero. With one worker the Plex
+edit after a minute idle fell from 1,459 to 221 ms and the median of ten
+edits two seconds apart fell from 1,452 to 217 ms. All ten got outcomes.
+Target two gave 223 and 218 ms respectively. At 250 ms intervals with
+one worker, 38 of 40 Plex edits were cancelled and the final edit still
+took 1,423 ms. At one-second intervals only three of ten finished.
+
+Opening 30 Plex equations with target one took 43.29 seconds, down from
+44.27. All 30 started cold. The single preamble switch took 1,455 ms
+versus 1,452 ms cold. With the base preamble the first preview took
+583 ms versus 543 ms and switching took 536 ms versus 531 ms.
+Load varied, so these differences may be noise. One run per configuration
+cannot establish a p95 across document opens or switches. A single slot
+also limits refill opportunities. Raising the target to two does not
+guarantee two waiting workers or establish a memory bound for a busier
+configuration.
+
+With target two the same Plex open took 45.23 seconds. Peak observed
+waiting memory for Plex was 540 MiB at target one and 543 MiB at two.
+The median of 20 explicitly ready Plex hits was 199 ms at target one
+and 193 ms at two. No run required a retry or a cold restart after a
+claim. Before timing, separate font setup for targets zero, one and two
+took 374, 371 and 357 ms for base and 1,294, 1,299 and 1,390 ms for Plex.
+
+The control run confirmed one cold start, a cancelled warming claim
+returned to its pool and one ready hit. A separate graphical Emacs with
+`markdown-mode` displayed a 73 × 26 pixel SVG at the equation position
+after a ready claim. The benchmark times callbacks, excluding placement.
+
+The `ready` workload waits for a ready worker before each of 20 edits.
+`idle` measures one edit 60 seconds after a seed. Editing runs submit
+ten edits at two-second intervals (every fourth invalid), ten at one
+second or forty at 250 ms, cancelling unfinished requests. `burst` queues
+ten equations, then replaces an edit after 250 ms. `other` switches
+preambles during warm-up. `invalid` opens twelve equations with every
+fourth invalid. Opening throughput is the equation count divided by
+total seconds.
+
+<details>
+<summary>One-job timings and resource use by workload</summary>
+
+All times are milliseconds. Outcomes count callbacks, including expected
+formula errors, over submissions. The difference counts cancellations.
+Median and nearest-rank p95 use each submission's delay to its own or
+a newer outcome. First and total run from the workload start to the
+first and final callback. Last measures only the final submission.
+A single observation gives no estimate of variation between runs.
+
+CPU sums the last observed CPU time per TeX or converter process through
+the final refill. RSS and waiting RSS are peak concurrent MiB for all
+children and undelivered workers respectively. Sampling every 20 ms can
+miss short processes, final CPU time and memory peaks. For seeded runs
+CPU includes preparing the first worker. Paths count cold starts, ready
+hits, warming transfers and cancellations while queued, in that order.
+Returns count reusable cancelled claims. Preemptions and workers unused
+at teardown show discarded warm-ups. Load is the one-minute average
+at workload start.
+
+| Fonts | Target | Workload | Outcomes | Median | p95 | First | Last | Total | CPU | RSS | Waiting | Paths | Returns | Preemptions | Unused | Load |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| base | 0 | first | 1/1 | 542 | 542 | 543 | 542 | 543 | 525 | 156 | 0 | 1/0/0/0 | 0 | 0 | 0 | 2.4 |
+| base | 0 | idle | 1/1 | 559 | 559 | 559 | 559 | 559 | 529 | 182 | 0 | 1/0/0/0 | 0 | 0 | 0 | 2.4 |
+| base | 0 | edits-2s | 10/10 | 541 | 569 | 563 | 536 | 18538 | 4947 | 168 | 0 | 10/0/0/0 | 0 | 0 | 0 | 2.0 |
+| base | 0 | edits-250ms | 1/40 | 5392 | 9768 | 10268 | 515 | 10268 | 9755 | 155 | 0 | 40/0/0/0 | 0 | 0 | 0 | 2.3 |
+| base | 0 | edits-1s | 10/10 | 552 | 648 | 542 | 545 | 9548 | 5357 | 170 | 0 | 10/0/0/0 | 0 | 0 | 0 | 2.4 |
+| base | 0 | open-30 | 30/30 | 7896 | 15141 | 513 | 15694 | 15698 | 14926 | 175 | 0 | 30/0/0/0 | 0 | 0 | 0 | 2.8 |
+| base | 0 | open-100 | 100/100 | 27006 | 51559 | 560 | 54347 | 54357 | 51834 | 177 | 0 | 100/0/0/0 | 0 | 0 | 0 | 3.4 |
+| base | 0 | burst | 11/12 | 3696 | 6208 | 585 | 5958 | 6210 | 5918 | 174 | 0 | 11/0/0/1 | 0 | 0 | 0 | 3.5 |
+| base | 0 | other | 1/1 | 531 | 531 | 531 | 531 | 531 | 508 | 180 | 0 | 1/0/0/0 | 0 | 0 | 0 | 3.5 |
+| base | 0 | invalid | 12/12 | 3236 | 5912 | 537 | 5912 | 5914 | 5618 | 172 | 0 | 12/0/0/0 | 0 | 0 | 0 | 3.5 |
+| base | 1 | first | 1/1 | 582 | 582 | 583 | 582 | 583 | 943 | 169 | 169 | 1/0/0/0 | 0 | 0 | 1 | 3.3 |
+| base | 1 | idle | 1/1 | 201 | 201 | 201 | 201 | 201 | 890 | 172 | 171 | 0/1/0/0 | 0 | 0 | 1 | 3.3 |
+| base | 1 | edits-2s | 10/10 | 207 | 231 | 167 | 214 | 18216 | 5287 | 175 | 175 | 0/10/0/0 | 0 | 0 | 1 | 3.4 |
+| base | 1 | edits-250ms | 2/40 | 5142 | 9518 | 190 | 518 | 10270 | 10353 | 170 | 170 | 37/1/2/0 | 1 | 0 | 1 | 3.3 |
+| base | 1 | edits-1s | 10/10 | 200 | 235 | 170 | 202 | 9204 | 5323 | 173 | 170 | 0/10/0/0 | 0 | 0 | 1 | 2.9 |
+| base | 1 | open-30 | 30/30 | 7952 | 14878 | 496 | 15390 | 15408 | 15052 | 173 | 153 | 30/0/0/0 | 0 | 0 | 1 | 2.8 |
+| base | 1 | open-100 | 100/100 | 26364 | 49888 | 510 | 52412 | 52463 | 50234 | 182 | 163 | 100/0/0/0 | 0 | 0 | 1 | 2.6 |
+| base | 1 | burst | 11/12 | 3750 | 6057 | 546 | 5810 | 6062 | 6061 | 172 | 164 | 11/0/0/1 | 0 | 0 | 1 | 3.2 |
+| base | 1 | other | 1/1 | 536 | 536 | 536 | 536 | 536 | 849 | 177 | 161 | 1/0/0/0 | 0 | 1 | 1 | 3.7 |
+| base | 1 | invalid | 12/12 | 3088 | 5747 | 523 | 5747 | 5751 | 5852 | 176 | 146 | 12/0/0/0 | 0 | 0 | 1 | 3.7 |
+| base | 1 | ready | 20/20 | 179 | 212 | 503 | 170 | 10822 | 10505 | 176 | 176 | 0/20/0/0 | 0 | 0 | 1 | 3.6 |
+| base | 2 | first | 1/1 | 532 | 532 | 533 | 532 | 533 | 845 | 169 | 159 | 1/0/0/0 | 0 | 0 | 1 | 3.1 |
+| base | 2 | idle | 1/1 | 204 | 204 | 204 | 204 | 204 | 856 | 171 | 171 | 0/1/0/0 | 0 | 0 | 1 | 3.1 |
+| base | 2 | edits-2s | 10/10 | 196 | 204 | 163 | 202 | 18204 | 4967 | 172 | 172 | 0/10/0/0 | 0 | 0 | 1 | 2.5 |
+| base | 2 | edits-250ms | 4/40 | 4129 | 8503 | 168 | 503 | 10257 | 10401 | 165 | 164 | 34/1/5/0 | 2 | 0 | 1 | 3.5 |
+| base | 2 | edits-1s | 10/10 | 200 | 212 | 164 | 182 | 9185 | 5314 | 175 | 172 | 0/10/0/0 | 0 | 0 | 1 | 3.3 |
+| base | 2 | open-30 | 30/30 | 7834 | 14542 | 495 | 15034 | 15051 | 14567 | 178 | 158 | 30/0/0/0 | 0 | 0 | 1 | 3.6 |
+| base | 2 | open-100 | 100/100 | 25365 | 47734 | 497 | 50209 | 50257 | 47900 | 179 | 161 | 100/0/0/0 | 0 | 0 | 1 | 3.3 |
+| base | 2 | burst | 11/12 | 3240 | 5481 | 495 | 5234 | 5486 | 5544 | 172 | 159 | 11/0/0/1 | 0 | 0 | 1 | 3.6 |
+| base | 2 | other | 1/1 | 493 | 493 | 493 | 493 | 493 | 784 | 162 | 162 | 1/0/0/0 | 0 | 1 | 1 | 3.3 |
+| base | 2 | invalid | 12/12 | 3090 | 5577 | 592 | 5577 | 5582 | 5688 | 178 | 154 | 12/0/0/0 | 0 | 0 | 1 | 3.3 |
+| base | 2 | ready | 20/20 | 168 | 195 | 497 | 168 | 10108 | 9911 | 175 | 174 | 0/20/0/0 | 0 | 0 | 1 | 3.1 |
+| plex | 0 | first | 1/1 | 1465 | 1465 | 1466 | 1465 | 1466 | 1446 | 496 | 0 | 1/0/0/0 | 0 | 0 | 0 | 3.8 |
+| plex | 0 | idle | 1/1 | 1459 | 1459 | 1459 | 1459 | 1459 | 1426 | 512 | 0 | 1/0/0/0 | 0 | 0 | 0 | 3.8 |
+| plex | 0 | edits-2s | 10/10 | 1452 | 1517 | 1441 | 1462 | 19462 | 14039 | 518 | 0 | 10/0/0/0 | 0 | 0 | 0 | 6.6 |
+| plex | 0 | edits-250ms | 1/40 | 6323 | 10699 | 11201 | 1447 | 11201 | 10581 | 496 | 0 | 40/0/0/0 | 0 | 0 | 0 | 5.1 |
+| plex | 0 | edits-1s | 1/10 | 6001 | 10502 | 10502 | 1500 | 10502 | 10400 | 513 | 0 | 10/0/0/0 | 0 | 0 | 0 | 7.3 |
+| plex | 0 | open-30 | 30/30 | 22582 | 42690 | 1453 | 44266 | 44269 | 43275 | 540 | 0 | 30/0/0/0 | 0 | 0 | 0 | 6.6 |
+| plex | 0 | open-100 | 100/100 | 74829 | 139727 | 1551 | 147230 | 147248 | 144316 | 541 | 0 | 100/0/0/0 | 0 | 0 | 0 | 4.5 |
+| plex | 0 | burst | 11/12 | 9772 | 16387 | 1479 | 16137 | 16389 | 16090 | 534 | 0 | 11/0/0/1 | 0 | 0 | 0 | 2.2 |
+| plex | 0 | other | 1/1 | 1452 | 1452 | 1452 | 1452 | 1452 | 1424 | 521 | 0 | 1/0/0/0 | 0 | 0 | 0 | 2.5 |
+| plex | 0 | invalid | 12/12 | 9202 | 17037 | 1446 | 17037 | 17038 | 16751 | 543 | 0 | 12/0/0/0 | 0 | 0 | 0 | 2.6 |
+| plex | 1 | first | 1/1 | 1448 | 1448 | 1448 | 1448 | 1448 | 2670 | 517 | 517 | 1/0/0/0 | 0 | 0 | 1 | 2.4 |
+| plex | 1 | idle | 1/1 | 221 | 221 | 221 | 221 | 221 | 2642 | 509 | 509 | 0/1/0/0 | 0 | 0 | 1 | 2.3 |
+| plex | 1 | edits-2s | 10/10 | 217 | 252 | 185 | 215 | 18218 | 15065 | 540 | 540 | 0/10/0/0 | 0 | 0 | 1 | 2.3 |
+| plex | 1 | edits-250ms | 2/40 | 6047 | 10424 | 198 | 1423 | 11176 | 12894 | 514 | 510 | 34/1/5/0 | 4 | 0 | 1 | 2.2 |
+| plex | 1 | edits-1s | 3/10 | 3930 | 8432 | 186 | 1428 | 10434 | 12659 | 532 | 532 | 7/1/2/0 | 0 | 0 | 1 | 2.2 |
+| plex | 1 | open-30 | 30/30 | 22313 | 41846 | 1446 | 43281 | 43293 | 43723 | 538 | 526 | 30/0/0/0 | 0 | 0 | 1 | 2.3 |
+| plex | 1 | open-100 | 100/100 | 73110 | 137982 | 1436 | 145498 | 145540 | 143852 | 541 | 512 | 100/0/0/0 | 0 | 0 | 1 | 2.1 |
+| plex | 1 | burst | 11/12 | 9652 | 16148 | 1459 | 15901 | 16153 | 17094 | 546 | 516 | 11/0/0/1 | 0 | 0 | 1 | 3.1 |
+| plex | 1 | other | 1/1 | 1455 | 1455 | 1455 | 1455 | 1455 | 2675 | 517 | 517 | 1/0/0/0 | 0 | 1 | 1 | 3.0 |
+| plex | 1 | invalid | 12/12 | 9178 | 17083 | 1441 | 17083 | 17088 | 18158 | 538 | 509 | 12/0/0/0 | 0 | 0 | 1 | 3.3 |
+| plex | 1 | ready | 20/20 | 199 | 223 | 1549 | 189 | 29873 | 30510 | 532 | 531 | 0/20/0/0 | 0 | 0 | 1 | 2.8 |
+| plex | 2 | first | 1/1 | 1532 | 1532 | 1533 | 1532 | 1533 | 2829 | 498 | 489 | 1/0/0/0 | 0 | 0 | 1 | 2.9 |
+| plex | 2 | idle | 1/1 | 223 | 223 | 223 | 223 | 223 | 2674 | 539 | 539 | 0/1/0/0 | 0 | 0 | 1 | 2.9 |
+| plex | 2 | edits-2s | 10/10 | 218 | 260 | 186 | 231 | 18234 | 15320 | 534 | 534 | 0/10/0/0 | 0 | 0 | 1 | 2.2 |
+| plex | 2 | edits-250ms | 2/40 | 6084 | 10460 | 190 | 1460 | 11212 | 13204 | 517 | 517 | 34/1/5/0 | 4 | 0 | 1 | 2.7 |
+| plex | 2 | edits-1s | 3/10 | 4003 | 8505 | 200 | 1503 | 10506 | 12808 | 510 | 510 | 7/1/2/0 | 0 | 0 | 1 | 2.8 |
+| plex | 2 | open-30 | 30/30 | 23044 | 43707 | 1611 | 45218 | 45230 | 45604 | 525 | 492 | 30/0/0/0 | 0 | 0 | 1 | 2.9 |
+| plex | 2 | open-100 | 100/100 | 74486 | 139144 | 1546 | 146445 | 146498 | 144931 | 541 | 514 | 100/0/0/0 | 0 | 0 | 1 | 2.8 |
+| plex | 2 | burst | 11/12 | 9436 | 15958 | 1447 | 15711 | 15963 | 16933 | 520 | 520 | 11/0/0/1 | 0 | 0 | 1 | 5.9 |
+| plex | 2 | other | 1/1 | 1447 | 1447 | 1447 | 1447 | 1447 | 2685 | 506 | 503 | 1/0/0/0 | 0 | 1 | 1 | 5.0 |
+| plex | 2 | invalid | 12/12 | 9200 | 16966 | 1455 | 16966 | 16971 | 17931 | 521 | 514 | 12/0/0/0 | 0 | 0 | 1 | 4.6 |
+| plex | 2 | ready | 20/20 | 193 | 216 | 1439 | 189 | 29394 | 30078 | 544 | 543 | 0/20/0/0 | 0 | 0 | 1 | 4.1 |
+
+</details>
 
 ## Phase 2: batches (held)
 

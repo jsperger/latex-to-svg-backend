@@ -49,8 +49,6 @@
   (skip-unless (latex-to-svg-backend-tests--have-plex))
   (latex-to-svg-backend-tests--probe latex-to-svg-backend-tests--plex))
 
-
-
 (defconst latex-to-svg-backend-tests--corpus
   '("$x+1$" "\\[\\sum_{i=1}^n i\\]"
     "\\begin{align}a&=b\\\\c&=d\\end{align}"
@@ -165,6 +163,25 @@
 (ert-deftest warm-corpus-inputs ()
   (latex-to-svg-backend-tests--compare "" '("$y$") t)
   (latex-to-svg-backend-tests--compare "" '("\\input{body.tex}")))
+
+(ert-deftest warm-benchmark-api ()
+  (let ((before (process-list))
+        (latex-to-svg-backend-benchmark-warm-workloads '(first)))
+    (cl-letf (((symbol-function 'latex-to-svg-backend-available-p) #'ignore))
+      (should (equal (latex-to-svg-backend-benchmark-warm 1 1 0) '(:skipped no-svg)))
+      (should (equal before (process-list))))
+    (latex-to-svg-backend-tests--require-tools)
+    (skip-unless (latex-to-svg-backend-available-p))
+    (let ((row (car (plist-get (latex-to-svg-backend-benchmark-warm 1 1 0) :samples))))
+      (should (= 1 (plist-get row :shown)))
+      (should (= 1 (plist-get row :cold)))
+      (should (> (plist-get row :first-ms) 0)))
+    (let ((latex-to-svg-backend-benchmark-warm-workloads '(control)))
+      (let ((row (car (plist-get (latex-to-svg-backend-benchmark-warm 1 1 1) :samples))))
+        (should (= 1 (plist-get row :returns)))
+        (should (= 1 (plist-get row :ready)))
+        (should (= 1 (plist-get row :cold)))))
+    (should-not (seq-difference (process-list) before))))
 
 (provide 'latex-to-svg-backend-warm-integration)
 ;;; latex-to-svg-backend-warm-integration.el ends here

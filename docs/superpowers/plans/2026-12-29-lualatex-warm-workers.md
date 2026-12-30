@@ -372,11 +372,11 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 `dev/lualatex-warm-workers.md`, `README.md`, `CHANGELOG.md` and the
 LaTeX options if measurements support enabling them.
 
-- [ ] Add `warm-benchmark-api` to the integration suite. Simulate missing
+- [x] Add `warm-benchmark-api` to the integration suite. Simulate missing
   SVG support and require no processes or timing samples. With SVG support
   check a real batch miss, one successful callback and an immediate
   image on re-query. Run the task 1 command with selector `warm-benchmark`.
-- [ ] Implement `latex-to-svg-backend-benchmark-warm (rounds jobs target)`
+- [x] Implement `latex-to-svg-backend-benchmark-warm (rounds jobs target)`
   returning per-workload samples. Exercise the public asynchronous API.
   Use the spec's workloads, fresh caches, explicit limits and
   bounded waits. Check `latex-to-svg-backend-available-p` first. Report
@@ -391,13 +391,13 @@ LaTeX options if measurements support enabling them.
   collecting timings. In the editing workloads cancel each request at the
   next edit and record, for every edit, the delay to its outcome or that of
   a newer one.
-- [ ] Compare target 0, target 1 with maximum 1 and target 2 with maximum 2
+- [x] Compare target 0, target 1 with maximum 1 and target 2 with maximum 2
   at matched job counts. Begin with one
   job. Include at least 20 ready edits per configuration that supports
   them. Report sample counts, median, p95, first and last preview,
   share of edits shown, CPU through refill, peak aggregate RSS, misses by
   dispatch path, discarded work and host load. Treat a timed-out run as a failure.
-- [ ] Apply the spec's release criteria with the Plex preamble: end-to-end
+- [x] Apply the spec's release criteria with the Plex preamble: end-to-end
   medians for the idle edit and for edits every 2 s, p95 no worse than cold
   for opening 30 equations and for one slot with another pool warming, and
   at most 600 MiB in waiting workers. With the base preamble require only

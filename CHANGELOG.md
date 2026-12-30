@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in, single-use LuaTeX workers for DVI previews. Set `latex-to-svg-backend-warm-workers` to 1 to prepare a preamble between edits. The global limit defaults to one waiting worker.
+
 ### Fixed
 
+- A failure to save a compile log no longer prevents pending callbacks or fallback rendering.
 - With a LuaTeX `latex-to-svg-backend-latex-program` (`lualatex`, `dvilualatex`), no equation was typeset while `latex-to-svg-backend-precompile` was on. Under TeX Live 2026 the dump of the preamble fails in `lua-uni-stage-tables.lua`, which stopped every compile; where the dump succeeds, LuaTeX ignores the `%&` line and loads its own `.fmt` file without the preamble, and a `.fmt` file dumped on top of `lualatex.fmt` loses the Lua state of packages such as `shellesc`. A LuaTeX program now compiles the full preamble and dumps nothing.
 
 ## [0.19.0] - 2026-11-06
