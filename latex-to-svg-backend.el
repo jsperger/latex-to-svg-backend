@@ -262,19 +262,20 @@ INPUTS does not hold; when it was killed, the compile reports nothing
         (buffer (plist-get waiter :buffer)))
     (puthash key (cons waiter pending) latex-to-svg-backend--pending)
     (unless pending
-      (latex-to-svg-backend--schedule
-       key
-       (lambda ()
-         (latex-to-svg-backend--with-requester buffer
-           (pcase-exhaustive engine
-             ((or 'nil 'latex)
-              (latex-to-svg-backend--compile key latex metadata inputs))
-             ('ratex
-              (latex-to-svg-backend--ratex-compile key latex inputs))
-             ('texres
-              (latex-to-svg-backend--texres-compile
-               key latex metadata inputs)))))
-       engine))))
+      (let* ((toolchain (when (memq engine '(nil latex)) (latex-to-svg-backend--latex-toolchain)))
+             (pool (and toolchain (latex-to-svg-backend--latex-warm-context inputs toolchain))))
+        (if pool
+            (latex-to-svg-backend--latex-schedule pool buffer key latex metadata inputs toolchain)
+          (latex-to-svg-backend--schedule
+           key
+           (lambda ()
+             (latex-to-svg-backend--with-requester buffer
+               (pcase-exhaustive engine
+                 ((or 'nil 'latex)
+                  (latex-to-svg-backend--compile key latex metadata inputs))
+                 ('ratex (latex-to-svg-backend--ratex-compile key latex inputs))
+                 ('texres (latex-to-svg-backend--texres-compile key latex metadata inputs)))))
+           engine))))))
 
 ;;;; Failed compiles and the fallback engine
 

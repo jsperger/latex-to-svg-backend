@@ -26,7 +26,7 @@
                (:conc-name latex-to-svg-backend--ww-))
   pool (owner (make-symbol "warm")) (state 'warming) handler
   process dir buffer main body token (scan 1) start deadline expires
-  startup timer claim key cold deliver sentinel pending-exit reason)
+  startup timer claim key cold deliver text sentinel pending-exit reason)
 
 (defun latex-to-svg-backend--warm-event (worker event &optional reason)
   (when latex-to-svg-backend--warm-event-function
@@ -78,7 +78,12 @@
       (pcase (latex-to-svg-backend--ww-state w)
         ('retired nil)
         ('sending (setf (latex-to-svg-backend--ww-pending-exit w) event))
-        ('running (funcall (latex-to-svg-backend--ww-sentinel w) process event))
+        ('running
+         ;; The adopted chain owns the buffer and directory from here.
+         (setf (latex-to-svg-backend--ww-state w) 'retired)
+         (setq latex-to-svg-backend--warm-workers (delq w latex-to-svg-backend--warm-workers))
+         (latex-to-svg-backend--warm-event w 'retire (if (latex-to-svg-backend--warm-owned-p w) 'finished 'cancelled))
+         (funcall (latex-to-svg-backend--ww-sentinel w) process event))
         (_ (latex-to-svg-backend--warm-notify w 'exit))))))
 
 (defun latex-to-svg-backend--warm-write (file text)
@@ -249,7 +254,9 @@
       (latex-to-svg-backend--warm-trim pool latex-to-svg-backend-warm-workers)
       (setf (latex-to-svg-backend--pool-keys pool) (seq-filter (lambda (k) (gethash k latex-to-svg-backend--pending))
                                                                (latex-to-svg-backend--pool-keys pool)))
-      (unless (or (latex-to-svg-backend--pool-keys pool) (latex-to-svg-backend--warm-waiting pool) (latex-to-svg-backend--pool-want pool)
+      (unless (or (latex-to-svg-backend--pool-keys pool) (latex-to-svg-backend--pool-want pool)
+                  ;; A send can reenter cancellation before it returns.
+                  (cl-find pool latex-to-svg-backend--warm-workers :key #'latex-to-svg-backend--ww-pool)
                   (latex-to-svg-backend--pool-retry pool) (latex-to-svg-backend--pool-disabled pool) (> (latex-to-svg-backend--pool-sends pool) 0))
         (setq latex-to-svg-backend--warm-pools (delq pool latex-to-svg-backend--warm-pools))))
     (latex-to-svg-backend--warm-trim nil latex-to-svg-backend-warm-workers-max)))
@@ -271,21 +278,144 @@
   (when context
     (list :choose (lambda (free) (latex-to-svg-backend--warm-choose context free)) :claim claim)))
 
-(defun latex-to-svg-backend--warm-handle (w event)
-  (if (eq event 'ready)
-      (let ((now (funcall latex-to-svg-backend--warm-now-function)))
-        (setf (latex-to-svg-backend--pool-warm-time (latex-to-svg-backend--ww-pool w)) (- now (latex-to-svg-backend--ww-start w))
-              (latex-to-svg-backend--ww-state w) 'ready
-              (latex-to-svg-backend--ww-expires w) (+ now latex-to-svg-backend-warm-worker-ttl)
-              (latex-to-svg-backend--ww-timer w) (run-at-time latex-to-svg-backend-warm-worker-ttl nil
-                                                              (lambda ()
-                                                                (when (eq (latex-to-svg-backend--ww-state w) 'ready)
-                                                                  (latex-to-svg-backend--warm-discard w 'expired)
-                                                                  (latex-to-svg-backend--fill-slots)))))
-        (latex-to-svg-backend--warm-event w 'ready)
-        (latex-to-svg-backend--release-worker-slot (latex-to-svg-backend--ww-owner w)))
-    (latex-to-svg-backend--warm-discard w event)))
 
+;;;; Claims and handoff
+
+(defun latex-to-svg-backend--warm-owned-p (w)
+  (and (latex-to-svg-backend--ww-key w) (eq (latex-to-svg-backend--ww-process w) (gethash (latex-to-svg-backend--ww-key w) latex-to-svg-backend--processes))))
+
+(defun latex-to-svg-backend--warm-unclaim (w)
+  (when (latex-to-svg-backend--ww-timer w) (cancel-timer (latex-to-svg-backend--ww-timer w)))
+  (setf (latex-to-svg-backend--ww-timer w) nil (latex-to-svg-backend--ww-claim w) nil
+        (latex-to-svg-backend--ww-key w) nil (latex-to-svg-backend--ww-cold w) nil (latex-to-svg-backend--ww-deliver w) nil))
+
+(defun latex-to-svg-backend--warm-return (w)
+  ;; Core has already unregistered the process.
+  (let ((pool (latex-to-svg-backend--ww-pool w)))
+    (process-put (latex-to-svg-backend--ww-process w) 'latex-to-svg-backend-release nil)
+    (latex-to-svg-backend--transfer-slot (latex-to-svg-backend--ww-key w) (latex-to-svg-backend--ww-owner w))
+    (latex-to-svg-backend--warm-unclaim w)
+    (if (and (latex-to-svg-backend--warm-live-p pool) (latex-to-svg-backend--warm-fresh-p pool)
+             (<= (length (latex-to-svg-backend--warm-waiting pool)) latex-to-svg-backend-warm-workers)
+             (<= (length (latex-to-svg-backend--warm-waiting)) latex-to-svg-backend-warm-workers-max))
+        (progn (setf (latex-to-svg-backend--ww-state w) 'warming)
+               (latex-to-svg-backend--warm-event w 'return))
+      (latex-to-svg-backend--warm-discard w 'cancelled))))
+
+(defun latex-to-svg-backend--warm-retry (pool failures failed)
+  (setf (latex-to-svg-backend--pool-want pool) nil)
+  (if (>= failures 3)
+      (setf (latex-to-svg-backend--pool-disabled pool) t)
+    (let (timer)
+      (setq timer
+            (run-at-time
+             (if (= failures 1) 5 30) nil
+             (lambda ()
+               (when (and (memq pool latex-to-svg-backend--warm-pools) (eq timer (latex-to-svg-backend--pool-retry pool)))
+                 (setf (latex-to-svg-backend--pool-retry pool) nil)
+                 (latex-to-svg-backend--warm-want pool)))))
+      (setf (latex-to-svg-backend--pool-retry pool) timer)))
+  (dolist (other (latex-to-svg-backend--warm-waiting pool))
+    (when (and (not (eq failed other)) (latex-to-svg-backend--warm-unclaimed-p other))
+      (latex-to-svg-backend--warm-discard other 'backoff))))
+
+(defun latex-to-svg-backend--warm-fallback (key start reason)
+  (when latex-to-svg-backend--warm-event-function (funcall latex-to-svg-backend--warm-event-function 'cold nil reason))
+  (latex-to-svg-backend--start-compile key start 'latex))
+
+(defun latex-to-svg-backend--warm-fail (w reason)
+  (let* ((pool (latex-to-svg-backend--ww-pool w))
+         (owned (latex-to-svg-backend--warm-owned-p w))
+         (key (latex-to-svg-backend--ww-key w)) (cold (latex-to-svg-backend--ww-cold w))
+         (state (latex-to-svg-backend--ww-state w)))
+    (when owned (remhash key latex-to-svg-backend--processes))
+    (unless (or (eq state 'ready) (eq reason 'stale)
+                (and key (not owned)) (not (latex-to-svg-backend--warm-live-p pool)))
+      (latex-to-svg-backend--warm-retry pool (if (eq state 'sending)
+                                                 (cl-incf (latex-to-svg-backend--pool-sends pool))
+                                               (cl-incf (latex-to-svg-backend--pool-starts pool))) w))
+    (latex-to-svg-backend--warm-discard w reason)
+    (if owned (latex-to-svg-backend--warm-fallback key cold reason) (latex-to-svg-backend--fill-slots))))
+
+(defun latex-to-svg-backend--warm-overdue (w)
+  (when (and (eq (latex-to-svg-backend--ww-state w) 'claimed) (latex-to-svg-backend--warm-owned-p w))
+    (let ((key (latex-to-svg-backend--ww-key w)) (cold (latex-to-svg-backend--ww-cold w)))
+      (remhash key latex-to-svg-backend--processes)
+      (process-put (latex-to-svg-backend--ww-process w) 'latex-to-svg-backend-release nil)
+      (latex-to-svg-backend--warm-unclaim w)
+      (if (and (latex-to-svg-backend--warm-live-p (latex-to-svg-backend--ww-pool w)) (latex-to-svg-backend--free-slot-p) (not latex-to-svg-backend--queue))
+          (progn
+            (setf (latex-to-svg-backend--ww-state w) 'warming)
+            (push (latex-to-svg-backend--ww-owner w) latex-to-svg-backend--running))
+        (latex-to-svg-backend--warm-retire w 'overdue))
+      (latex-to-svg-backend--warm-fallback key cold 'overdue))))
+
+(defun latex-to-svg-backend--warm-begin (w)
+  (when (latex-to-svg-backend--ww-timer w) (cancel-timer (latex-to-svg-backend--ww-timer w)))
+  (setf (latex-to-svg-backend--ww-timer w) nil)
+  (if (not (latex-to-svg-backend--warm-fresh-p (latex-to-svg-backend--ww-pool w)))
+      (latex-to-svg-backend--warm-fail w 'stale)
+    (condition-case err
+        (funcall (latex-to-svg-backend--ww-deliver w) w)
+      (error
+       (if (eq (latex-to-svg-backend--ww-state w) 'claimed) (latex-to-svg-backend--warm-fail w 'prepare)
+         (signal (car err) (cdr err)))))))
+
+(defun latex-to-svg-backend--warm-claim (w key cold begin)
+  (let ((ready (eq (latex-to-svg-backend--ww-state w) 'ready))
+        (proc (latex-to-svg-backend--ww-process w))
+        (claim (make-symbol "claim")))
+    (setf (latex-to-svg-backend--ww-state w) 'claimed (latex-to-svg-backend--ww-key w) key (latex-to-svg-backend--ww-cold w) cold
+          (latex-to-svg-backend--ww-deliver w) begin (latex-to-svg-backend--ww-claim w) claim)
+    (puthash key proc latex-to-svg-backend--processes)
+    (process-put proc 'latex-to-svg-backend-release (lambda () (latex-to-svg-backend--warm-return w)))
+    (when (latex-to-svg-backend--ww-timer w) (cancel-timer (latex-to-svg-backend--ww-timer w)))
+    (latex-to-svg-backend--warm-event w 'claim (if ready 'ready 'warming))
+    (cond
+     ((not (process-live-p proc)) (latex-to-svg-backend--warm-fail w 'exit))
+     (ready (latex-to-svg-backend--warm-begin w))
+     (t
+      (let ((deadline (min (latex-to-svg-backend--ww-deadline w)
+                           (+ (latex-to-svg-backend--ww-start w) (latex-to-svg-backend--warm-limit (latex-to-svg-backend--ww-pool w))))))
+        (setf (latex-to-svg-backend--ww-timer w)
+              (run-at-time (max 0 (- deadline (funcall latex-to-svg-backend--warm-now-function))) nil
+                           (lambda ()
+                             (when (eq claim (latex-to-svg-backend--ww-claim w))
+                               (latex-to-svg-backend--warm-overdue w))))))))))
+
+(defun latex-to-svg-backend--warm-deliver (w sentinel)
+  ;; The sentinel can run synchronously during a send.  Commit the
+  ;; handoff only once the write has returned successfully.
+  (let ((pool (latex-to-svg-backend--ww-pool w)))
+    (if (not (condition-case nil
+                 (progn (latex-to-svg-backend--warm-send w (latex-to-svg-backend--ww-text w) sentinel) t)
+               (error nil)))
+        (latex-to-svg-backend--warm-fail w 'handoff)
+      (setf (latex-to-svg-backend--ww-state w) 'running)
+      (when (latex-to-svg-backend--warm-live-p pool) (setf (latex-to-svg-backend--pool-sends pool) 0))
+      (latex-to-svg-backend--warm-event w 'delivery)
+      (latex-to-svg-backend--warm-want pool)
+      (when (latex-to-svg-backend--ww-pending-exit w)
+        (latex-to-svg-backend--warm-sentinel (latex-to-svg-backend--ww-process w) (latex-to-svg-backend--ww-pending-exit w))))))
+
+(defun latex-to-svg-backend--warm-handle (w event)
+  (let ((pool (latex-to-svg-backend--ww-pool w)))
+    (if (eq event 'ready)
+        (let ((now (funcall latex-to-svg-backend--warm-now-function)))
+          (when (latex-to-svg-backend--warm-live-p pool)
+            (setf (latex-to-svg-backend--pool-starts pool) 0 (latex-to-svg-backend--pool-warm-time pool) (- now (latex-to-svg-backend--ww-start w))))
+          (latex-to-svg-backend--warm-event w 'ready)
+          (if (eq (latex-to-svg-backend--ww-state w) 'claimed)
+              (latex-to-svg-backend--warm-begin w)
+            (setf (latex-to-svg-backend--ww-state w) 'ready
+                  (latex-to-svg-backend--ww-expires w) (+ now latex-to-svg-backend-warm-worker-ttl)
+                  (latex-to-svg-backend--ww-timer w) (run-at-time latex-to-svg-backend-warm-worker-ttl nil
+                                                                  (lambda ()
+                                                                    (when (eq (latex-to-svg-backend--ww-state w) 'ready)
+                                                                      (latex-to-svg-backend--warm-discard w 'expired)
+                                                                      (latex-to-svg-backend--fill-slots)))))
+            (latex-to-svg-backend--release-worker-slot (latex-to-svg-backend--ww-owner w))))
+      (latex-to-svg-backend--warm-fail w event))))
 (defun latex-to-svg-backend--warm-room-p (pool)
   (or (< (length (latex-to-svg-backend--warm-waiting)) latex-to-svg-backend-warm-workers-max)
       (when-let* ((victim (latex-to-svg-backend--warm-oldest (latex-to-svg-backend--warm-waiting) 'ready))

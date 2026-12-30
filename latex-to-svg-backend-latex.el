@@ -1183,8 +1183,42 @@ The effective deadline scales with observed preamble load times."
   (concat (plist-get toolchain :prefix) latex "\n"
           (plist-get toolchain :suffix) "\\end{document}\n"))
 
+(defun latex-to-svg-backend--latex-schedule (pool buffer key latex metadata inputs toolchain)
+  (let ((converter latex-to-svg-backend-dvisvgm-program)
+        (prefix latex-to-svg-backend-metadata-prefix))
+    (push key (latex-to-svg-backend--pool-keys pool))
+    (setq toolchain (plist-put toolchain :program (plist-get (latex-to-svg-backend--pool-snapshot pool) :command)))
+    (cl-labels ((start (worker)
+                  (latex-to-svg-backend--with-requester buffer
+                    (latex-to-svg-backend--warm-call pool
+                                                     (lambda ()
+                                                       (let ((latex-to-svg-backend-dvisvgm-program converter)
+                                                             (latex-to-svg-backend-metadata-prefix prefix))
+                                                         (latex-to-svg-backend--compile key latex metadata inputs toolchain pool worker))))))
+                (cold () (start nil)))
+      (latex-to-svg-backend--schedule
+       key (lambda ()
+             (when latex-to-svg-backend--warm-event-function (funcall latex-to-svg-backend--warm-event-function 'cold nil nil))
+             (latex-to-svg-backend--warm-want pool)
+             (cold))
+       'latex (latex-to-svg-backend--warm-dispatch pool (lambda (w) (latex-to-svg-backend--warm-claim w key #'cold #'start)))))))
+
+(defun latex-to-svg-backend--latex-wrap (pool worker)
+  (let ((start (funcall latex-to-svg-backend--warm-now-function))
+        (prefix latex-to-svg-backend-metadata-prefix))
+    (lambda (stage handle)
+      (lambda (proc event)
+        (latex-to-svg-backend--warm-call pool
+                                         (lambda ()
+                                           (let ((latex-to-svg-backend-metadata-prefix prefix))
+                                             (when (and (not worker) (eq stage 'latex)
+                                                        (memq (process-status proc) '(exit signal))
+                                                        (memq pool latex-to-svg-backend--warm-pools))
+                                               (setf (latex-to-svg-backend--pool-cold-time pool) (- (funcall latex-to-svg-backend--warm-now-function) start)))
+                                             (funcall handle proc event))))))))
+
 (defun latex-to-svg-backend--compile
-    (key latex &optional metadata inputs toolchain)
+    (key latex &optional metadata inputs toolchain context worker)
   "Asynchronously compile LATEX to the color-independent cache SVG for KEY.
 METADATA, when non-nil, is stored as the INITIAL value in KEY's `.eld'
 sidecar alongside the FINAL captured from the log (see
@@ -1192,7 +1226,8 @@ sidecar alongside the FINAL captured from the log (see
 `latex-to-svg-backend--latex-inputs', nil meaning the current buffer's.
 TOOLCHAIN is the plist of
 `latex-to-svg-backend--latex-toolchain', nil meaning that one; another
-engine that compiles with LaTeX passes its own.
+engine that compiles with LaTeX passes its own.  CONTEXT holds the
+launch snapshot for LuaTeX, and WORKER is a claimed process.
 
 LATEX is placed verbatim in the document body (the caller supplies
 valid body LaTeX and chooses inline vs display via delimiters).
@@ -1236,7 +1271,7 @@ A theme change therefore re-tints from cache without recompiling."
                    (gethash (latex-to-svg-backend--format-key preamble program)
                             latex-to-svg-backend--format-stamps)))
              (store (plist-get toolchain :store))
-             (dir (latex-to-svg-backend--scratch-dir))
+             (dir (if worker (latex-to-svg-backend--ww-dir worker) (latex-to-svg-backend--scratch-dir)))
              (tex (expand-file-name "equation.tex" dir))
              (output (expand-file-name (plist-get toolchain :output) dir))
              (svg (latex-to-svg-backend--svg-file key))
@@ -1257,10 +1292,10 @@ A theme change therefore re-tints from cache without recompiling."
                              (concat macros "\n"))
                            "\\begin{document}\n"))
              (offset (seq-count (lambda (c) (eq c ?\n))
-                                (concat head (plist-get toolchain :prefix))))
+                                (concat (unless worker head) (plist-get toolchain :prefix))))
              (cleanup (lambda () (delete-directory dir t)))
-             (output-buffer (generate-new-buffer
-                             (format " *latex-to-svg-backend-%s*" key))))
+             (output-buffer (if worker (latex-to-svg-backend--ww-buffer worker) (generate-new-buffer
+                                                                                 (format " *latex-to-svg-backend-%s*" key)))))
         ;; Pin UTF-8 on write.  LaTeX has read UTF-8 by default since its
         ;; 2018-04-01 release, so the encoding belongs here and not in an
         ;; `inputenc' line: adding a package to the preamble would rehash
@@ -1271,9 +1306,10 @@ A theme change therefore re-tints from cache without recompiling."
         ;; say) makes `write-region' *prompt* -- fatal in a background compile,
         ;; and no `.tex' is written at all.  Same hazard the log copy guards
         ;; (`--compile-failed'), but this file carries the user's own math.
-        (let ((coding-system-for-write 'utf-8-unix))
-          (with-temp-file tex
-            (insert head (latex-to-svg-backend--latex-body toolchain latex))))
+        (unless worker
+          (let ((coding-system-for-write 'utf-8-unix))
+            (with-temp-file tex
+              (insert head (latex-to-svg-backend--latex-body toolchain latex)))))
         (latex-to-svg-backend--run-process-chain
          key dir output-buffer
          (cons (list 'latex
@@ -1285,7 +1321,11 @@ A theme change therefore re-tints from cache without recompiling."
                                    "-halt-on-error"
                                    "equation.tex"))
                      output
-                     latex-to-svg-backend--latex-environment)
+                     latex-to-svg-backend--latex-environment
+                     (when worker
+                       (lambda (sentinel)
+                         (setf (latex-to-svg-backend--ww-text worker) (latex-to-svg-backend--latex-body toolchain latex))
+                         (latex-to-svg-backend--warm-deliver worker sentinel))))
                (funcall (plist-get toolchain :convert) dir output))
          (lambda (success &optional exit)
            (let* ((stored
@@ -1306,6 +1346,7 @@ A theme change therefore re-tints from cache without recompiling."
              (unwind-protect
                  (if stored
                      (progn
+                       (when context (latex-to-svg-backend--warm-prove context))
                        ;; Capture compile metadata before DIR is cleaned up.
                        (latex-to-svg-backend--write-metadata key dir metadata)
                        (latex-to-svg-backend--notify-pending key))
@@ -1322,7 +1363,8 @@ A theme change therefore re-tints from cache without recompiling."
                (latex-to-svg-backend--compile-done key)
                (when (buffer-live-p output-buffer)
                  (kill-buffer output-buffer))
-               (funcall cleanup)))))))))
+               (funcall cleanup))))
+         (when context (latex-to-svg-backend--latex-wrap context worker)))))))
 
 (defun latex-to-svg-backend--warn-obsolete-alias (alias)
   "Warn that ALIAS, an obsolete alias, is set.

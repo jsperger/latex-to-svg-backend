@@ -265,11 +265,11 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 **Files** — Modify `latex-to-svg-backend.el`, `latex-to-svg-backend-core.el`,
 `latex-to-svg-backend-latex.el`, `latex-to-svg-backend-warm.el` and offline tests.
 
-- [ ] Add `warm-adopt-success`, `warm-adopt-retry` and `warm-adopt-cancel`.
+- [x] Add `warm-adopt-success`, `warm-adopt-retry` and `warm-adopt-cancel`.
   Drive a first cold success, an idle refill, then claims on either side
   of readiness. Assert one body write, one send, one conversion, one
   sidecar and exactly one outcome per live waiter.
-- [ ] At `--enqueue` capture eligible context once per distinct job. An
+- [x] At `--enqueue` capture eligible context once per distinct job. An
   eligible cold compile starts with that snapshot, not the sentinel-time
   `exec-path` and `process-environment`; other compiles are unchanged.
   Give `--compile` optional context and worker arguments after TOOLCHAIN.
@@ -277,14 +277,14 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   Call `--warm-prove` only after successful storage in a live generation.
   Restore the captured context in delayed continuations. Exercise a
   fallback into LaTeX, a killed requester and a cache hit.
-- [ ] Extend `--run-process-chain` with an optional fifth stage field,
+- [x] Extend `--run-process-chain` with an optional fifth stage field,
   an adoption function taking the normal stage sentinel. Register the
   process under KEY at claim. Use `--warm-deliver (worker sentinel)`
   to remove the release property, write and close the body, install the exit
   continuation and send, in that order.
   Hold synchronous exit events until send returns. Reuse stage output
   validation and ordinary conversion. No second TeX process on success.
-- [ ] Implement `--warm-fail (worker reason)` with the spec's failure
+- [x] Implement `--warm-fail (worker reason)` with the spec's failure
   table. Detach only the matching process. Invoke the saved cold START
   via `--start-compile` in the same slot once before delivery on failure.
   Test two waiters, startup timeout after claim, a body that cannot be
@@ -293,16 +293,16 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   Assert retry delays 5 and 30 s, then suppression, and no cold replay
   after delivery. Simulate a ready process exiting unused and assert
   that no refill loop starts.
-- [ ] Implement `--warm-overdue (worker)`, run by a timer set at claim. It
+- [x] Implement `--warm-overdue (worker)`, run by a timer set at claim. It
   runs the cold START in the request's slot, and gives the worker a free
   slot of its own or retires it. Assert no failure or retry, three times in
   a row, and that both waiters are kept.
-- [ ] Cancel before readiness: assert that the worker is back in its pool
+- [x] Cancel before readiness: assert that the worker is back in its pool
   with its slot, that no generated body exists, and that a new request claims
   the same process. Repeat ten times and assert one TeX process in all.
   Reset the pool, make its inputs stale or lower a limit first, and assert
   that the worker is retired instead.
-- [ ] Add `warm-adopt-reset` for both format commands. Reset partway
+- [x] Add `warm-adopt-reset` for both format commands. Reset partway
   through a claimed warm-up with two waiters. Withhold the marker and
   advance to the original deadline. Require exactly one cold START in
   the same slot, both callbacks once and no failure charged to the pool.
@@ -310,23 +310,23 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   pool with the same key. Assert no mutation, retry, proof or refill
   from old events. Repeat with a timely marker (deliver once) and with
   cancellation of the last waiter (retire without fallback).
-- [ ] Guard foreground events by process and claim identity. Guard pool
+- [x] Guard foreground events by process and claim identity. Guard pool
   changes separately by generation, including cold fallback completion.
   After reset, retire a stalled worker at the first deadline or terminal
   event even when another slot is free.
-- [ ] Add `warm-adopt-log-write`. Force `file-error` writing the cached
+- [x] Add `warm-adopt-log-write`. Force `file-error` writing the cached
   `.log` after a delivered failure with two waiters. Repeat with an old
   log present and with `--log-file` itself signaling `file-error`. Include
   a non-quiet waiter. Require two callbacks, the original kind, `:log nil`,
   no cold replay and complete slot and scratch cleanup. Check fallback
   and tentative requests still follow their ordinary rules.
-- [ ] In core's `--compile-failed` guard log path creation and copying.
+- [x] In core's `--compile-failed` guard log path creation and copying.
   On file error warn the waiters and omit `:key` and `:log` from the
   `--failure` call. Give `--report-failure` an optional `no-log` argument
   to skip path lookup and linking on this path. Guard the diagnostic
   for a failed sidecar write against another path error too.
   Continue ordinary failure recording, fallback and notification.
-- [ ] Cancel during send and during conversion. Reuse
+- [x] Cancel during send and during conversion. Reuse
   the key immediately and fire the old sentinel. Verify the replacement
   remains registered, no stale notification, no leaked scratch files,
   timers or buffers. Run `warm-adopt` and the full offline suite.
