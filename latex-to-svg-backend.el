@@ -262,19 +262,20 @@ INPUTS does not hold; when it was killed, the compile reports nothing
         (buffer (plist-get waiter :buffer)))
     (puthash key (cons waiter pending) latex-to-svg-backend--pending)
     (unless pending
-      (latex-to-svg-backend--schedule
-       key
-       (lambda ()
-         (latex-to-svg-backend--with-requester buffer
-           (pcase-exhaustive engine
-             ((or 'nil 'latex)
-              (latex-to-svg-backend--compile key latex metadata inputs))
-             ('ratex
-              (latex-to-svg-backend--ratex-compile key latex inputs))
-             ('texres
-              (latex-to-svg-backend--texres-compile
-               key latex metadata inputs)))))
-       engine))))
+      (let* ((toolchain (when (memq engine '(nil latex)) (latex-to-svg-backend--latex-toolchain)))
+             (pool (and toolchain (latex-to-svg-backend--latex-warm-context inputs toolchain))))
+        (if pool
+            (latex-to-svg-backend--latex-schedule pool buffer key latex metadata inputs toolchain)
+          (latex-to-svg-backend--schedule
+           key
+           (lambda ()
+             (latex-to-svg-backend--with-requester buffer
+               (pcase-exhaustive engine
+                 ((or 'nil 'latex)
+                  (latex-to-svg-backend--compile key latex metadata inputs))
+                 ('ratex (latex-to-svg-backend--ratex-compile key latex inputs))
+                 ('texres (latex-to-svg-backend--texres-compile key latex metadata inputs)))))
+           engine))))))
 
 ;;;; Failed compiles and the fallback engine
 
@@ -350,7 +351,7 @@ written by 0.18.1 or older has no stamp, so it does not hold."
      :message (plist-get record :message)
      :line (plist-get record :line)
      :column (plist-get record :column)
-     :key key)))
+     :key (unless (plist-get record :no-log) key))))
 
 (defun latex-to-svg-backend--fall-back (latex fallback metadata waiter inputs)
   "Take WAITER's request for LATEX over to the engine FALLBACK.
@@ -596,7 +597,7 @@ Call within the target buffer: the engines read their options there (see
            ((null fallback)
             (unless quiet
               (latex-to-svg-backend--report-failure
-               key latex engine (plist-get failure :message)))
+               key latex engine (plist-get failure :message) (plist-get failure :log)))
             (latex-to-svg-backend--call-back callback failure)
             nil)
            (t

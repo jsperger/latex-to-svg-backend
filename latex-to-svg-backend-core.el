@@ -164,12 +164,12 @@ end.  A compile holds its place from its first process to its last:
 ;; `latex-to-svg-backend--schedule').  A compile holds its slot until
 ;; `latex-to-svg-backend--compile-done', across all its processes.
 (defvar latex-to-svg-backend--queue nil
-  "Compiles waiting for a slot, oldest first, as (KEY START ENGINE) lists.
+  "Compiles waiting for a slot, oldest first, as (KEY START ENGINE DISPATCH) lists.
 START is a function of no arguments that starts the compile of KEY by
 ENGINE.")
 
 (defvar latex-to-svg-backend--running nil
-  "Content keys of the compiles holding a slot.")
+  "Equation keys and opaque worker symbols holding slots.")
 
 (defvar latex-to-svg-backend--processes (make-hash-table :test 'equal)
   "In-memory map of content key to the process of its compile running now.
@@ -965,15 +965,18 @@ process only."
      :sentinel sentinel)))
 
 (defun latex-to-svg-backend--run-process-chain
-    (key dir output-buffer stages done)
+    (key dir output-buffer stages done &optional launch)
   "Run STAGES sequentially in DIR, logging to OUTPUT-BUFFER, then call DONE.
 KEY is the content key of the compile: the process of the stage that
 runs is in `latex-to-svg-backend--processes' under KEY.
 Each element of STAGES is (NAME COMMAND OUTPUT-FILE ENVIRONMENT), where
 COMMAND is an argv list passed directly to `make-process' and the
 optional ENVIRONMENT is as for `latex-to-svg-backend--start-process'.
-Each stage's
-terminal status, exit status, and sentinel event are logged to
+An optional fifth field adopts a running process by accepting its
+completion sentinel.  LAUNCH, if given, replaces
+`latex-to-svg-backend--start-process' for new stages, leaving callbacks
+outside the launch context.
+Each stage's terminal status, exit status, and sentinel event are logged to
 OUTPUT-BUFFER.  A stage succeeds only when it exits with status zero
 and OUTPUT-FILE exists.  DONE is called once with non-nil on complete
 success and nil on any failed exit, signal, missing output, or process
@@ -992,76 +995,78 @@ A stage whose process is no longer under KEY was cancelled (see
 deletes DIR and does not call DONE."
   (cl-labels
       ((run
-        (remaining)
-        (if (null remaining)
-            (funcall done t)
-          (pcase-let* ((`(,stage ,command ,output-file ,environment)
-                        (car remaining))
-                       (settled nil))
-            (condition-case err
-                (puthash
-                 key
-                 (latex-to-svg-backend--start-process
-                  stage command dir output-buffer
-                  (lambda (process event)
-                    (let ((status (process-status process)))
-                      (when (and (not settled)
-                                 (memq status '(exit signal)))
-                        (setq settled t)
-                        (if (not (eq (gethash key latex-to-svg-backend--processes)
-                                     process))
-                            ;; Cancelled: nobody waits for the outcome.
-                            (progn
-                              (when (buffer-live-p output-buffer)
-                                (kill-buffer output-buffer))
-                              (delete-directory dir t))
-                          (remhash key latex-to-svg-backend--processes)
-                          (let* ((exit-status (process-exit-status process))
-                                 (output-exists (file-exists-p output-file)))
-                            (let ((print-escape-newlines t))
-                              (latex-to-svg-backend--append-process-log
-                               output-buffer
-                               (format "[%s] status=%s exit-status=%d event=%S"
-                                       stage status exit-status event)))
-                            (when (and (eq status 'exit)
-                                       (zerop exit-status)
-                                       (not output-exists))
-                              (latex-to-svg-backend--append-process-log
-                               output-buffer
-                               (format "[%s] expected output missing: %S"
-                                       stage output-file)))
-                            (cond
-                             ((and (eq status 'exit)
-                                   (zerop exit-status)
-                                   output-exists)
-                              (run (cdr remaining)))
-                             ((and (eq status 'exit)
-                                   (= exit-status 127)
-                                   (file-name-absolute-p (car command))
-                                   (not (file-executable-p (car command))))
-                              (latex-to-svg-backend--append-process-log
-                               output-buffer
-                               (format "[%s] program not found: %s"
-                                       stage (car command)))
-                              (funcall done nil (cons stage (car command))))
-                             ((and (eq status 'exit)
-                                   (not (zerop exit-status)))
-                              (funcall done nil (cons stage exit-status)))
-                             (t (funcall done nil))))))))
-                  environment)
-                 latex-to-svg-backend--processes)
-              (file-missing
-               (latex-to-svg-backend--append-process-log
-                output-buffer
-                (format "[%s] failed to start: %s"
-                        stage (error-message-string err)))
-               (funcall done nil (cons stage (car command))))
-              (error
-               (latex-to-svg-backend--append-process-log
-                output-buffer
-                (format "[%s] failed to start: %s"
-                        stage (error-message-string err)))
-               (funcall done nil)))))))
+         (remaining)
+         (if (null remaining)
+             (funcall done t)
+           (pcase-let* ((`(,stage ,command ,output-file ,environment . ,extra)
+                         (car remaining))
+                        (adopt (car extra))
+                        (settled nil)
+                        (sentinel
+                         (lambda (process event)
+                           (let ((status (process-status process)))
+                             (when (and (not settled)
+                                        (memq status '(exit signal)))
+                               (setq settled t)
+                               (if (not (eq (gethash key latex-to-svg-backend--processes)
+                                            process))
+                                   ;; Cancelled: nobody waits for the outcome.
+                                   (progn
+                                     (when (buffer-live-p output-buffer)
+                                       (kill-buffer output-buffer))
+                                     (delete-directory dir t))
+                                 (remhash key latex-to-svg-backend--processes)
+                                 (let* ((exit-status (process-exit-status process))
+                                        (output-exists (file-exists-p output-file)))
+                                   (let ((print-escape-newlines t))
+                                     (latex-to-svg-backend--append-process-log
+                                      output-buffer
+                                      (format "[%s] status=%s exit-status=%d event=%S"
+                                              stage status exit-status event)))
+                                   (when (and (eq status 'exit)
+                                              (zerop exit-status)
+                                              (not output-exists))
+                                     (latex-to-svg-backend--append-process-log
+                                      output-buffer
+                                      (format "[%s] expected output missing: %S"
+                                              stage output-file)))
+                                   (cond
+                                    ((and (eq status 'exit)
+                                          (zerop exit-status)
+                                          output-exists)
+                                     (run (cdr remaining)))
+                                    ((and (eq status 'exit)
+                                          (= exit-status 127)
+                                          (file-name-absolute-p (car command))
+                                          (not (file-executable-p (car command))))
+                                     (latex-to-svg-backend--append-process-log
+                                      output-buffer
+                                      (format "[%s] program not found: %s"
+                                              stage (car command)))
+                                     (funcall done nil (cons stage (car command))))
+                                    ((and (eq status 'exit)
+                                          (not (zerop exit-status)))
+                                     (funcall done nil (cons stage exit-status)))
+                                    (t (funcall done nil))))))))))
+             (if adopt
+                 (funcall adopt sentinel)
+               (condition-case err
+                   (puthash key
+                            (funcall (or launch #'latex-to-svg-backend--start-process)
+                                     stage command dir output-buffer sentinel environment)
+                            latex-to-svg-backend--processes)
+                 (file-missing
+                  (latex-to-svg-backend--append-process-log
+                   output-buffer
+                   (format "[%s] failed to start: %s"
+                           stage (error-message-string err)))
+                  (funcall done nil (cons stage (car command))))
+                 (error
+                  (latex-to-svg-backend--append-process-log
+                   output-buffer
+                   (format "[%s] failed to start: %s"
+                           stage (error-message-string err)))
+                  (funcall done nil))))))))
     (run stages)))
 
 ;;;; Compile slots
@@ -1070,22 +1075,63 @@ deletes DIR and does not call DONE."
   "Return how many compiles may run at once (see `latex-to-svg-backend-jobs')."
   (max 1 (or latex-to-svg-backend-jobs (num-processors))))
 
-(defun latex-to-svg-backend--schedule (key start &optional engine)
-  "Start the compile of KEY by ENGINE by calling START once a slot is free.
-START is a function of no arguments.  Compiles start in the order they
-were scheduled.  ENGINE is as for `latex-to-svg-backend--failure'."
-  (setq latex-to-svg-backend--queue
-        (nconc latex-to-svg-backend--queue (list (list key start engine))))
+(defvar latex-to-svg-backend--preempt-function nil)
+(defvar latex-to-svg-backend--reconcile-function nil)
+(defvar latex-to-svg-backend--refill-function nil)
+(defvar latex-to-svg-backend--draining nil)
+(defvar latex-to-svg-backend--drain-again nil)
+
+(defun latex-to-svg-backend--schedule (key start &optional engine dispatch)
+  "Queue START for KEY and ENGINE, with optional worker DISPATCH.
+The chooser receives a free-slot flag and returns (WORKER . OWNER)
+or nil.  A nil OWNER needs a free slot.  The claim function receives
+WORKER once KEY owns its slot."
+  (setq latex-to-svg-backend--queue (nconc latex-to-svg-backend--queue (list (list key start engine dispatch))))
   (latex-to-svg-backend--fill-slots))
 
+(defun latex-to-svg-backend--free-slot-p ()
+  (< (length latex-to-svg-backend--running) (latex-to-svg-backend--jobs)))
+
+(defun latex-to-svg-backend--transfer-slot (from to)
+  (setcar (member from latex-to-svg-backend--running) to))
+
+(defun latex-to-svg-backend--release-worker-slot (owner)
+  (when (memq owner latex-to-svg-backend--running)
+    (setq latex-to-svg-backend--running (delq owner latex-to-svg-backend--running))
+    (latex-to-svg-backend--fill-slots)))
+
+(defun latex-to-svg-backend--dispatch-head ()
+  "Try the oldest request and return non-nil if progress was made."
+  (pcase-let* ((job (car latex-to-svg-backend--queue))
+               (`(,key ,start ,engine ,dispatch) job)
+               (choose (plist-get dispatch :choose))
+               (choice (and choose (funcall choose (latex-to-svg-backend--free-slot-p))))
+               (owner (cdr choice)))
+    (cond
+     ;; Selection may retire stale workers and trigger a synchronous drain.
+     ((not (eq job (car latex-to-svg-backend--queue))) t)
+     ((or owner (latex-to-svg-backend--free-slot-p))
+      (pop latex-to-svg-backend--queue)
+      (if owner (latex-to-svg-backend--transfer-slot owner key) (push key latex-to-svg-backend--running))
+      (latex-to-svg-backend--start-compile
+       key (if choice
+               (lambda () (funcall (plist-get dispatch :claim) (car choice)))
+             start)
+       engine)
+      t)
+     (latex-to-svg-backend--preempt-function (funcall latex-to-svg-backend--preempt-function)))))
+
 (defun latex-to-svg-backend--fill-slots ()
-  "Start queued compiles while a slot is free."
-  (while (and latex-to-svg-backend--queue
-              (< (length latex-to-svg-backend--running)
-                 (latex-to-svg-backend--jobs)))
-    (pcase-let ((`(,key ,start ,engine) (pop latex-to-svg-backend--queue)))
-      (push key latex-to-svg-backend--running)
-      (latex-to-svg-backend--start-compile key start engine))))
+  "Drain demand in FIFO order before requesting a deferred refill."
+  (if latex-to-svg-backend--draining
+      (setq latex-to-svg-backend--drain-again t)
+    (let ((latex-to-svg-backend--draining t) (latex-to-svg-backend--drain-again t))
+      (while latex-to-svg-backend--drain-again
+        (setq latex-to-svg-backend--drain-again nil)
+        (when latex-to-svg-backend--reconcile-function (funcall latex-to-svg-backend--reconcile-function))
+        (while (and latex-to-svg-backend--queue (latex-to-svg-backend--dispatch-head)))
+        (when (and latex-to-svg-backend--refill-function (not latex-to-svg-backend--queue) (latex-to-svg-backend--free-slot-p))
+          (funcall latex-to-svg-backend--refill-function))))))
 
 (defun latex-to-svg-backend--start-compile (key start &optional engine)
   "Call START, which starts the compile of KEY in the slot KEY holds.
@@ -1175,32 +1221,33 @@ to call."
     ;; First, as `delete-process' runs the sentinel, which finds the
     ;; process missing and does not end the compile.
     (remhash key latex-to-svg-backend--processes)
-    (delete-process process)
-    (latex-to-svg-backend--compile-done key)))
+    (if-let* ((release (process-get process 'latex-to-svg-backend-release)))
+        (progn (funcall release) (latex-to-svg-backend--fill-slots))
+      (delete-process process)
+      (latex-to-svg-backend--compile-done key))))
 
-(defun latex-to-svg-backend--report-failure (key latex engine &optional message)
+(defun latex-to-svg-backend--report-failure (key latex engine &optional message log)
   "Warn that ENGINE could not compile LATEX, whose content key is KEY.
 Once per equation per buffer, in the current buffer, the one that
 requested it (see `latex-to-svg-backend--warn').  MESSAGE is the
 failure's (see `latex-to-svg-backend--failure'), or nil.  The warning
-links to KEY's saved log when there is one."
-  (let ((log (latex-to-svg-backend--log-file key)))
-    (when (latex-to-svg-backend--warn
-           (concat "compile failed/" key)
-           (format "%s compile failed for: %s%s\nSee log: %s"
-                   (latex-to-svg-backend--engine-name engine)
-                   (truncate-string-to-width latex 60 nil nil t)
-                   (if message (concat "\n" message) "")
-                   (if (file-exists-p log) log "(no log available)")))
-      (when (and (file-exists-p log) (get-buffer "*Warnings*"))
-        (with-current-buffer "*Warnings*"
-          (let ((inhibit-read-only t))
-            (goto-char (point-max))
-            (save-excursion
-              (when (search-backward log nil t)
-                (make-text-button (point) (+ (point) (length log))
-                                  'action (lambda (_) (find-file log))
-                                  'help-echo "Open the compile log")))))))))
+links to the saved LOG when available."
+  (when (latex-to-svg-backend--warn
+         (concat "compile failed/" key)
+         (format "%s compile failed for: %s%s\nSee log: %s"
+                 (latex-to-svg-backend--engine-name engine)
+                 (truncate-string-to-width latex 60 nil nil t)
+                 (if message (concat "\n" message) "")
+                 (if (and log (file-exists-p log)) log "(no log available)")))
+    (when (and (and log (file-exists-p log)) (get-buffer "*Warnings*"))
+      (with-current-buffer "*Warnings*"
+        (let ((inhibit-read-only t))
+          (goto-char (point-max))
+          (save-excursion
+            (when (search-backward log nil t)
+              (make-text-button (point) (+ (point) (length log))
+                                'action (lambda (_) (find-file log))
+                                'help-echo "Open the compile log"))))))))
 
 (defun latex-to-svg-backend--report-missing-program (engine program)
   "Warn that ENGINE could not run PROGRAM, because it is not found.
@@ -1288,7 +1335,7 @@ That is when FILE exists and its modification time is MTIME."
   "Record in KEY's `.eld' sidecar that the formula failed to compile.
 FAILURE is the plist of `latex-to-svg-backend--failure'.  The record is
 `(:failed t . FAILURE)' without `:log' and `:program', followed by
-STAMP: the log is found from KEY when the record is read, and a
+STAMP.  The log is found from KEY unless `:no-log' is set, and a
 recorded failure is the formula's, so no program is missing.  STAMP is
 the plist of (NAME . MTIME) pairs (see
 `latex-to-svg-backend--file-stamp') of the engine's program and of the
@@ -1315,23 +1362,52 @@ of the equation."
                                  :message (plist-get failure :message)
                                  :line (plist-get failure :line)
                                  :column (plist-get failure :column))
+                           (unless (plist-get failure :log) '(:no-log t))
                            stamp)
                    (current-buffer)))))
     (file-error
      (latex-to-svg-backend--warn-waiters
       key "recording a failed compile"
-      (format "Cannot record the failed compile in %s: %s.
+      (format "Cannot record the failed compile: %s.
 The equation is compiled again on every request.  %s"
-              (latex-to-svg-backend--meta-file key) (error-message-string err)
+              (error-message-string err)
               (latex-to-svg-backend--cache-fix))))))
 
+(defun latex-to-svg-backend--save-compile-log (key dir process-output)
+  "Save diagnostics from DIR and PROCESS-OUTPUT for KEY and return the path."
+  (condition-case err
+      (let* ((log-src (expand-file-name "equation.log" dir))
+             (log-dst (latex-to-svg-backend--log-file key))
+             (have-tex-log (file-exists-p log-src))
+             (have-output (not (string-empty-p (or process-output "")))))
+        (when (or have-tex-log have-output)
+          (let ((coding-system-for-read 'raw-text)
+                (coding-system-for-write 'raw-text))
+            (with-temp-file log-dst
+              (when have-tex-log
+                (insert-file-contents log-src)
+                (goto-char (point-max))
+                (unless (bolp)
+                  (insert "\n")))
+              (when have-output
+                (when have-tex-log
+                  (insert "\n--- process output ---\n"))
+                (insert process-output)))))
+        (and (or have-tex-log have-output) log-dst))
+    (file-error
+     (latex-to-svg-backend--warn-waiters key "saving compile log"
+                                         (format "Cannot save compile log: %s"
+                                                 (error-message-string err)))
+     nil)))
+
 (defun latex-to-svg-backend--compile-failed
-    (key latex dir &optional process-output engine fault exit stamp)
+    (key latex dir &optional process-output engine fault exit stamp root)
   "Handle a failed compile of LATEX by ENGINE for KEY.
 DIR is the scratch directory containing equation.log when LaTeX
 created one.  PROCESS-OUTPUT is the captured stdout and stderr from
 the engine's processes.  A persistent log containing the
-available diagnostics is written to the cache directory.
+available diagnostics is written to the cache directory.  ROOT, if
+non-nil, selects the cache captured by the request for those writes.
 
 FAULT non-nil says the engine rejected the formula itself, so
 compiling it again would fail again.  It is the plist (:message MESSAGE
@@ -1365,70 +1441,50 @@ program that was not found, if any.
 The log is copied byte-for-byte (`raw-text' in and out): a TeX log
 echoing an unencodable Unicode character would otherwise make
 `write-region' prompt for a coding system from a background compile."
-  (let* ((log-src (expand-file-name "equation.log" dir))
-         (log-dst (latex-to-svg-backend--log-file key))
-         (have-tex-log (file-exists-p log-src))
-         (have-output (not (string-empty-p (or process-output "")))))
-    (when (or have-tex-log have-output)
-      (let ((coding-system-for-read 'raw-text)
-            (coding-system-for-write 'raw-text))
-        (with-temp-file log-dst
-          (when have-tex-log
-            (insert-file-contents log-src)
-            (goto-char (point-max))
-            (unless (bolp)
-              (insert "\n")))
-          (when have-output
-            (when have-tex-log
-              (insert "\n--- process output ---\n"))
-            (insert process-output)))))
-    (let* ((missing (and (stringp (cdr exit)) (cdr exit)))
-           (fault (and (not missing) fault))
-           (outcome
-            (cond
-             (missing
-              (latex-to-svg-backend--failure
-               'setup engine
-               :message (latex-to-svg-backend--missing-program-message
-                         engine missing)
-               :key key :program missing))
-             (fault
-              (apply #'latex-to-svg-backend--failure 'formula engine
-                     :key key fault))
-             (t
-              (latex-to-svg-backend--failure
-               'setup engine
-               :message (latex-to-svg-backend--setup-message engine exit)
-               :key key)))))
-      (when (and fault (not (latex-to-svg-backend--tentative-p key)))
-        (latex-to-svg-backend--record-failure key outcome stamp))
-      (dolist (waiter (gethash key latex-to-svg-backend--pending))
-        (let ((fallback (plist-get waiter :fallback))
-              (buffer (plist-get waiter :buffer)))
-          (cond
-           ((and fault fallback)
-            ;; The fallback's own waiter has none, so a failure there is
-            ;; reported instead of falling back again.  Its callback is
-            ;; called when the fallback ends.
-            (condition-case fb-err
-                (latex-to-svg-backend--with-requester buffer
-                  (funcall fallback
-                           (plist-put (copy-sequence waiter) :fallback nil)))
-              (error
-               (message "latex-to-svg-backend: fallback error: %S" fb-err)
-               (latex-to-svg-backend--call-back
-                (plist-get waiter :callback) outcome))))
-           (t
-            (when (buffer-live-p buffer)
+  (let* ((missing (and (stringp (cdr exit)) (cdr exit)))
+         (fault (and (not missing) fault))
+         (outcome
+          (let* ((latex-to-svg-backend-cache-directory (or root latex-to-svg-backend-cache-directory))
+                 (log (latex-to-svg-backend--save-compile-log key dir process-output))
+                 (result
+                  (cond
+                   (missing
+                    (latex-to-svg-backend--failure
+                     'setup engine :message (latex-to-svg-backend--missing-program-message engine missing)
+                     :log log :program missing))
+                   (fault (apply #'latex-to-svg-backend--failure 'formula engine :log log fault))
+                   (t (latex-to-svg-backend--failure
+                       'setup engine :message (latex-to-svg-backend--setup-message engine exit) :log log)))))
+            (when (and fault (not (latex-to-svg-backend--tentative-p key)))
+              (latex-to-svg-backend--record-failure key result stamp))
+            result)))
+    (dolist (waiter (gethash key latex-to-svg-backend--pending))
+      (let ((fallback (plist-get waiter :fallback))
+            (buffer (plist-get waiter :buffer)))
+        (cond
+         ((and fault fallback)
+          ;; The fallback's own waiter has none, so a failure there is
+          ;; reported instead of falling back again.  Its callback is
+          ;; called when the fallback ends.
+          (condition-case fb-err
               (latex-to-svg-backend--with-requester buffer
-                (cond
-                 (missing
-                  (latex-to-svg-backend--report-missing-program engine missing))
-                 ((not (plist-get waiter :quiet))
-                  (latex-to-svg-backend--report-failure
-                   key latex engine (plist-get outcome :message))))))
-            (latex-to-svg-backend--call-back
-             (plist-get waiter :callback) outcome))))))))
+                (funcall fallback
+                         (plist-put (copy-sequence waiter) :fallback nil)))
+            (error
+             (message "latex-to-svg-backend: fallback error: %S" fb-err)
+             (latex-to-svg-backend--call-back
+              (plist-get waiter :callback) outcome))))
+         (t
+          (when (buffer-live-p buffer)
+            (latex-to-svg-backend--with-requester buffer
+              (cond
+               (missing
+                (latex-to-svg-backend--report-missing-program engine missing))
+               ((not (plist-get waiter :quiet))
+                (latex-to-svg-backend--report-failure
+                 key latex engine (plist-get outcome :message) (plist-get outcome :log))))))
+          (latex-to-svg-backend--call-back
+           (plist-get waiter :callback) outcome)))))))
 
 ;;;; Cache maintenance (garbage collection)
 

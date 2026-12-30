@@ -32,6 +32,7 @@
 
 (require 'latex-to-svg-backend-core)
 (require 'project)
+(require 'latex-to-svg-backend-warm)
 
 (defgroup latex-to-svg-backend-latex nil
   "The LaTeX engine of `latex-to-svg-backend': `latex' + `dvisvgm'."
@@ -224,7 +225,13 @@ a change to the preamble, to a file listed in
 installation.  A `.fmt' file dumped by
 another LaTeX binary (after a TeX toolchain upgrade, or with another TeX
 on the variable `exec-path') is detected and dumped again;
-`latex-to-svg-backend-flush-format' is the manual escape hatch."
+`latex-to-svg-backend-flush-format' is the manual escape hatch.
+
+A LuaTeX `latex-to-svg-backend-latex-program', such as `lualatex' or
+`dvilualatex', always compiles the full preamble: LuaTeX ignores the
+`%&' line, and a `.fmt' file dumped on top of `lualatex.fmt' loses the
+Lua state of the packages that set one up as they load (`shellesc',
+which `standalone' loads, among them)."
   :type 'boolean
   :safe #'booleanp
   :group 'latex-to-svg-backend-latex)
@@ -473,6 +480,16 @@ in TeX, the NAME of a `-progname=NAME' argument of PROGRAM."
                          (match-string 1 arg)))
                   (cdr command))
         (file-name-nondirectory (car (split-string (car command)))))))
+
+(defun latex-to-svg-backend--luatex-p (&optional program)
+  "Return non-nil when the TeX PROGRAM is LuaTeX.
+PROGRAM is as for `latex-to-svg-backend--tex-command'; it is LuaTeX
+when the name of its `.fmt' file (see
+`latex-to-svg-backend--latex-format-name') starts with \"lua\" or
+\"dvilua\", as `lualatex', `dvilualatex' and `luahbtex' do.  Its
+preamble is not precompiled (see `latex-to-svg-backend-precompile')."
+  (string-match-p "\\`\\(?:dvi\\)?lua"
+                  (latex-to-svg-backend--latex-format-name program)))
 
 (defun latex-to-svg-backend--format-key (preamble &optional program)
   "Return the cache key naming the precompiled `.fmt' file of PREAMBLE.
@@ -821,11 +838,13 @@ Returns (failed . LOG) when the dump failed, LOG being its log (see
 `latex-to-svg-backend--format-log-file'): the dump it runs, or an
 earlier one whose stamp is fresh.  The caller then compiles nothing (see
 `latex-to-svg-backend--format-failed').  Returns nil, so the caller
-uses a full compile, when precompilation is off or PROGRAM cannot be
-started.  When PROGRAM is not found, it returns nil and writes no
-stamp, so the compile reports the missing program and the dump runs
-once PROGRAM is installed."
-  (when latex-to-svg-backend-precompile
+uses a full compile, when precompilation is off, PROGRAM is LuaTeX (see
+`latex-to-svg-backend--luatex-p'), or PROGRAM cannot be started.  When
+PROGRAM is not found, it returns nil and writes no stamp, so the compile
+reports the missing program and the dump runs once PROGRAM is
+installed."
+  (when (and latex-to-svg-backend-precompile
+             (not (latex-to-svg-backend--luatex-p program)))
     (let* ((fkey (latex-to-svg-backend--format-key preamble program))
            (fmt (latex-to-svg-backend--format-file fkey))
            (latex-bin (latex-to-svg-backend--latex-binary program))
@@ -882,6 +901,7 @@ hatch for a stale `.fmt' file the stamp missed — a TeX toolchain
 upgrade or an update of the distribution is handled on its own (see
 `latex-to-svg-backend--format-stamp'), so this is rarely needed."
   (interactive)
+  (latex-to-svg-backend--warm-reset)
   (clrhash latex-to-svg-backend--format-stamps)
   (let ((dir (expand-file-name "fmt" (latex-to-svg-backend--cache-dir))))
     (when (file-directory-p dir)
@@ -901,6 +921,7 @@ for it, so the next compile dumps it again.  Other preambles'
 `.fmt' files stay (see `latex-to-svg-backend-flush-format')."
   (interactive)
   (let ((preamble (latex-to-svg-backend--preamble)))
+    (latex-to-svg-backend--warm-reset preamble)
     (dolist (program (delete-dups
                       (mapcar #'funcall latex-to-svg-backend--format-programs)))
       (let* ((fkey (latex-to-svg-backend--format-key preamble program))
@@ -946,9 +967,8 @@ Called on a successful compile, before DIR is cleaned up."
           (file-error
            (latex-to-svg-backend--warn-waiters
             key "writing compile metadata"
-            (format "Cannot write %s: %s.
+            (format "Cannot write compile metadata: %s.
 The equation's number is lost.  %s"
-                    (latex-to-svg-backend--meta-file key)
                     (error-message-string err)
                     (latex-to-svg-backend--cache-fix)))))))))
 
@@ -961,8 +981,10 @@ otherwise, so `latex-to-svg-backend--latex-formula-error' finds its
 column.  They change only the log's formatting, so they are not part of
 the cache key.  texres reads them from version 0.7.9 on.")
 
-(defun latex-to-svg-backend--latex-formula-error (dir latex offset)
+(defun latex-to-svg-backend--latex-formula-error (dir latex offset &optional body-file)
   "Return the error LaTeX stopped on in the input, as a plist, or nil.
+With BODY-FILE, parse file-line errors and give coordinates only
+for that exact relative path.
 Nil when the log in scratch DIR shows no rejected input.  The input is
 rejected when `equation.log' has a `! ' error line, such as \"! Undefined
 control sequence.\" or \"! LaTeX Error: File `siunitx.sty' not found.\":
@@ -987,33 +1009,41 @@ counted."
         (let ((coding-system-for-read 'raw-text))
           (insert-file-contents log))
         (goto-char (point-min))
-        (when (and (re-search-forward "^! \\(.*\\)$" nil t)
-                   (not (string-prefix-p "I can't write on file"
-                                         (match-string 1))))
-          (let ((message (match-string 1))
-                ;; With `-halt-on-error' the next `! ' line is TeX's
-                ;; "==> Fatal error occurred".
-                (end (save-excursion
-                       (if (re-search-forward "^! " nil t)
-                           (match-beginning 0)
-                         (point-max))))
-                (line nil)
-                (column nil))
-            (forward-line 1)
-            (while (looking-at "[ \t]+\\([^ \t\n].*\\)$")
-              (setq message (concat message " " (match-string 1)))
-              (forward-line 1))
-            (when (re-search-forward "^l\\.\\([0-9]+\\) \\(.*\\)$" end t)
-              (let ((n (- (string-to-number (match-string 1)) offset))
-                    (before (match-string 2)))
-                (when (<= 1 n (1+ (seq-count (lambda (c) (eq c ?\n)) latex)))
-                  (setq line n
-                        column (unless (string-prefix-p "..." before)
-                                 (length (decode-coding-string
-                                          before 'utf-8)))))))
-            (list :message (string-trim (decode-coding-string message 'utf-8))
-                  :line line
-                  :column column)))))))
+        (let ((pattern (if body-file
+                           ;; TeX names a file with no extension by its
+                           ;; path: `./', `../' or an absolute one.
+                           (concat "^\\(?:! \\|\\(.+\\.[[:alnum:]_-]+"
+                                   "\\|\\(?:\\.\\{0,2\\}\\|[[:alpha:]]:\\)/.+?\\)"
+                                   ":\\([0-9]+\\): \\)\\(.*\\)$")
+                         "^! \\(.*\\)$")))
+          (when (and (re-search-forward pattern nil t)
+                     (not (string-prefix-p "I can't write on file"
+                                           (match-string (if body-file 3 1)))))
+            (let* ((message (match-string (if body-file 3 1)))
+                   (source (and body-file (equal body-file (match-string 1))
+                                (string-to-number (match-string 2))))
+                   (count (1+ (seq-count (lambda (c) (eq c ?\n)) latex)))
+                   (line (and source (<= 1 (- source offset) count) (- source offset)))
+                   column
+                   (end (save-excursion
+                          (if (re-search-forward pattern nil t)
+                              (match-beginning 0)
+                            (point-max)))))
+              (forward-line 1)
+              (while (looking-at "[ \t]+\\([^ \t\n].*\\)$")
+                (setq message (concat message " " (match-string 1)))
+                (forward-line 1))
+              (when (re-search-forward "^l\\.\\([0-9]+\\) \\(.*\\)$" end t)
+                (let ((n (- (string-to-number (match-string 1)) offset))
+                      (before (match-string 2)))
+                  (when (if body-file (and line (= n line)) (<= 1 n count))
+                    (setq line n
+                          column (unless (string-prefix-p "..." before)
+                                   (length (decode-coding-string
+                                            before 'utf-8)))))))
+              (list :message (string-trim (decode-coding-string message 'utf-8))
+                    :line line
+                    :column column))))))))
 
 (defconst latex-to-svg-backend--latex-baseline-mark
   (concat "\\ifhmode\\ifnum\\prevgraf=0 \\special{dvisvgm:raw "
@@ -1099,8 +1129,112 @@ equation's font (`latex-to-svg-backend--latex-x-height-mark')."
                  (latex-to-svg-backend--move-to-cache
                   (expand-file-name "equation.svg" dir) svg))))
 
+
+
+;;;; Speculative LuaTeX workers
+
+(defcustom latex-to-svg-backend-warm-workers 0
+  "Target number of waiting LuaTeX workers per preamble and launch context.
+Zero disables warming.  A worker is started only after a successful
+DVI render and may consume hundreds of megabytes."
+  :type 'natnum :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-workers-max 1
+  "Maximum number of undelivered workers across all pools.
+Zero disables warming.  Active requests finish when this is lowered."
+  :type 'natnum :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-worker-startup-timeout 30
+  "Seconds allowed for a worker to reach its readiness marker."
+  :type 'number :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-worker-claim-timeout 3
+  "Minimum seconds from startup before abandoning a slow claim.
+The effective deadline scales with observed preamble load times."
+  :type 'number :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-worker-ttl 300
+  "Seconds to retain an unused ready worker."
+  :type 'number :group 'latex-to-svg-backend-latex)
+
+(defun latex-to-svg-backend--latex-warm-fresh-p (snapshot)
+  (let* ((inputs (plist-get snapshot :inputs))
+         (binary (latex-to-svg-backend--latex-binary (plist-get snapshot :command))))
+    (and binary
+         (latex-to-svg-backend--format-fresh-p (plist-get snapshot :stamp) binary)
+         (seq-every-p
+          (lambda (key)
+            (let ((files (plist-get inputs key)))
+              (latex-to-svg-backend--same-file-stamps-p
+               files (mapcar (lambda (entry) (latex-to-svg-backend--preamble-file-stamp (car entry)))
+                             files))))
+          '(:package-files :macro-files)))))
+
+(defun latex-to-svg-backend--latex-warm-context (inputs toolchain)
+  (when (and (latex-to-svg-backend--warm-enabled-p) (eq 'latex (plist-get toolchain :engine)))
+    (let* ((program (plist-get toolchain :program))
+           (binary (and (latex-to-svg-backend--luatex-p program) (latex-to-svg-backend--latex-binary program))))
+      (when binary
+        (latex-to-svg-backend--warm-pool-for
+         (list :command (copy-sequence (latex-to-svg-backend--tex-command program))
+               :inputs (list :preamble (plist-get inputs :preamble)
+                             :macros (plist-get inputs :macros)
+                             :package-files (plist-get inputs :package-files)
+                             :macro-files (plist-get inputs :macro-files))
+               :stamp (latex-to-svg-backend--toolchain-stamp binary nil)
+               :environment latex-to-svg-backend--latex-environment
+               :exec-path (copy-sequence exec-path)
+               :env (copy-sequence process-environment)
+               :root (expand-file-name (latex-to-svg-backend--cache-dir-name))
+               :fault (lambda (w)
+                        (latex-to-svg-backend--latex-formula-error (latex-to-svg-backend--ww-dir w) "" 0 (latex-to-svg-backend--ww-body w)))
+               :fresh #'latex-to-svg-backend--latex-warm-fresh-p))))))
+
+(defun latex-to-svg-backend--latex-body (toolchain latex)
+  (concat (plist-get toolchain :prefix) latex "\n"
+          (plist-get toolchain :suffix) "\\end{document}\n"))
+
+(defun latex-to-svg-backend--latex-schedule (pool buffer key latex metadata inputs toolchain)
+  (let ((converter latex-to-svg-backend-dvisvgm-program)
+        (prefix latex-to-svg-backend-metadata-prefix))
+    (push key (latex-to-svg-backend--pool-keys pool))
+    (setq toolchain (plist-put toolchain :program (plist-get (latex-to-svg-backend--pool-snapshot pool) :command)))
+    (cl-labels ((start (worker)
+                  (latex-to-svg-backend--with-requester buffer
+                    ;; Only the setup reads the snapshot.  The chain can end
+                    ;; at once and call back, so it runs outside.
+                    (funcall
+                     (latex-to-svg-backend--warm-call pool
+                                                      (lambda ()
+                                                        (let ((latex-to-svg-backend-dvisvgm-program converter)
+                                                              (latex-to-svg-backend-metadata-prefix prefix))
+                                                          (latex-to-svg-backend--compile key latex metadata inputs toolchain pool worker)))))))
+                (cold () (start nil)))
+      (latex-to-svg-backend--schedule
+       key (lambda ()
+             (when latex-to-svg-backend--warm-event-function (funcall latex-to-svg-backend--warm-event-function 'cold nil nil))
+             (latex-to-svg-backend--warm-want pool)
+             (cold))
+       'latex (latex-to-svg-backend--warm-dispatch pool (lambda (w) (latex-to-svg-backend--warm-claim w key #'cold #'start)))))))
+
+(defun latex-to-svg-backend--latex-launch (pool)
+  "Launch each new stage in POOL's environment, keeping sentinels outside it."
+  (lambda (stage command dir buffer handle environment)
+    (let* ((start (funcall latex-to-svg-backend--warm-now-function))
+           (sentinel
+            (if (not (eq stage 'latex)) handle
+              (lambda (proc event)
+                (when (and (memq (process-status proc) '(exit signal))
+                           (memq pool latex-to-svg-backend--warm-pools))
+                  (setf (latex-to-svg-backend--pool-cold-time pool)
+                        (- (funcall latex-to-svg-backend--warm-now-function) start)))
+                (funcall handle proc event)))))
+      (latex-to-svg-backend--warm-call
+       pool (lambda ()
+              (latex-to-svg-backend--start-process stage command dir buffer sentinel environment))))))
+
 (defun latex-to-svg-backend--compile
-    (key latex &optional metadata inputs toolchain)
+    (key latex &optional metadata inputs toolchain context worker)
   "Asynchronously compile LATEX to the color-independent cache SVG for KEY.
 METADATA, when non-nil, is stored as the INITIAL value in KEY's `.eld'
 sidecar alongside the FINAL captured from the log (see
@@ -1108,7 +1242,10 @@ sidecar alongside the FINAL captured from the log (see
 `latex-to-svg-backend--latex-inputs', nil meaning the current buffer's.
 TOOLCHAIN is the plist of
 `latex-to-svg-backend--latex-toolchain', nil meaning that one; another
-engine that compiles with LaTeX passes its own.
+engine that compiles with LaTeX passes its own.  CONTEXT holds the
+launch snapshot for LuaTeX, and WORKER is a claimed process.  With
+CONTEXT, start no process: return a function of no arguments that does,
+to be called outside the bindings of the snapshot.
 
 LATEX is placed verbatim in the document body (the caller supplies
 valid body LaTeX and chooses inline vs display via delimiters).
@@ -1152,7 +1289,9 @@ A theme change therefore re-tints from cache without recompiling."
                    (gethash (latex-to-svg-backend--format-key preamble program)
                             latex-to-svg-backend--format-stamps)))
              (store (plist-get toolchain :store))
-             (dir (latex-to-svg-backend--scratch-dir))
+             (root (and context latex-to-svg-backend-cache-directory))
+             (prefix latex-to-svg-backend-metadata-prefix)
+             (dir (if worker (latex-to-svg-backend--ww-dir worker) (latex-to-svg-backend--scratch-dir)))
              (tex (expand-file-name "equation.tex" dir))
              (output (expand-file-name (plist-get toolchain :output) dir))
              (svg (latex-to-svg-backend--svg-file key))
@@ -1171,12 +1310,12 @@ A theme change therefore re-tints from cache without recompiling."
                            (if (string-empty-p macros)
                                ""
                              (concat macros "\n"))
-                           "\\begin{document}\n"
-                           (plist-get toolchain :prefix)))
-             (offset (seq-count (lambda (c) (eq c ?\n)) head))
+                           "\\begin{document}\n"))
+             (offset (seq-count (lambda (c) (eq c ?\n))
+                                (concat (unless worker head) (plist-get toolchain :prefix))))
              (cleanup (lambda () (delete-directory dir t)))
-             (output-buffer (generate-new-buffer
-                             (format " *latex-to-svg-backend-%s*" key))))
+             (output-buffer (if worker (latex-to-svg-backend--ww-buffer worker) (generate-new-buffer
+                                                                                 (format " *latex-to-svg-backend-%s*" key)))))
         ;; Pin UTF-8 on write.  LaTeX has read UTF-8 by default since its
         ;; 2018-04-01 release, so the encoding belongs here and not in an
         ;; `inputenc' line: adding a package to the preamble would rehash
@@ -1187,18 +1326,15 @@ A theme change therefore re-tints from cache without recompiling."
         ;; say) makes `write-region' *prompt* -- fatal in a background compile,
         ;; and no `.tex' is written at all.  Same hazard the log copy guards
         ;; (`--compile-failed'), but this file carries the user's own math.
-        (let ((coding-system-for-write 'utf-8-unix))
-          (with-temp-file tex
-            (insert head
-                    ;; LATEX is inserted verbatim: it already carries its own
-                    ;; math delimiters / environment (chosen by the
-                    ;; front-end), which also decide inline vs display sizing.
-                    ;; A newline after it, so that a `%' comment at the end of
-                    ;; LATEX does not hide the suffix.
-                    latex "\n"
-                    (or (plist-get toolchain :suffix) "")
-                    "\\end{document}\n")))
-        (latex-to-svg-backend--run-process-chain
+        (unless worker
+          (let ((coding-system-for-write 'utf-8-unix))
+            (with-temp-file tex
+              (insert head (latex-to-svg-backend--latex-body toolchain latex)))))
+        ;; With CONTEXT, evaluate the arguments under its bindings and
+        ;; leave the call to the caller, outside them.
+        (funcall
+         (if context #'apply-partially #'funcall)
+         #'latex-to-svg-backend--run-process-chain
          key dir output-buffer
          (cons (list 'latex
                      ;; TeX reads its command line as a line of input, and the
@@ -1209,7 +1345,11 @@ A theme change therefore re-tints from cache without recompiling."
                                    "-halt-on-error"
                                    "equation.tex"))
                      output
-                     latex-to-svg-backend--latex-environment)
+                     latex-to-svg-backend--latex-environment
+                     (when worker
+                       (lambda (sentinel)
+                         (setf (latex-to-svg-backend--ww-text worker) (latex-to-svg-backend--latex-body toolchain latex))
+                         (latex-to-svg-backend--warm-deliver worker sentinel))))
                (funcall (plist-get toolchain :convert) dir output))
          (lambda (success &optional exit)
            (let* ((stored
@@ -1230,23 +1370,27 @@ A theme change therefore re-tints from cache without recompiling."
              (unwind-protect
                  (if stored
                      (progn
+                       (when context (latex-to-svg-backend--warm-prove context))
                        ;; Capture compile metadata before DIR is cleaned up.
-                       (latex-to-svg-backend--write-metadata key dir metadata)
+                       (let ((latex-to-svg-backend-cache-directory (or root latex-to-svg-backend-cache-directory))
+                             (latex-to-svg-backend-metadata-prefix (if context prefix latex-to-svg-backend-metadata-prefix)))
+                         (latex-to-svg-backend--write-metadata key dir metadata))
                        (latex-to-svg-backend--notify-pending key))
                    (let ((fault (and (eq (car exit) 'latex)
                                      (latex-to-svg-backend--latex-formula-error
-                                      dir latex offset))))
+                                      dir latex offset (and worker (latex-to-svg-backend--ww-body worker))))))
                      (latex-to-svg-backend--compile-failed
                       key latex dir
                       (latex-to-svg-backend--process-output output-buffer)
                       (plist-get toolchain :engine) fault exit
                       (and fault
                            (latex-to-svg-backend--toolchain-stamp
-                            binary format-stamp)))))
+                            binary format-stamp)) root)))
                (latex-to-svg-backend--compile-done key)
                (when (buffer-live-p output-buffer)
                  (kill-buffer output-buffer))
-               (funcall cleanup)))))))))
+               (funcall cleanup))))
+         (when context (latex-to-svg-backend--latex-launch context)))))))
 
 (defun latex-to-svg-backend--warn-obsolete-alias (alias)
   "Warn that ALIAS, an obsolete alias, is set.

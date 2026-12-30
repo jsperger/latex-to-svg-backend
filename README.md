@@ -178,7 +178,9 @@ In a running Emacs, load `dev/latex-to-svg-backend-benchmark.el` and call `M-x l
 
 Returns an image now when one can be produced synchronously (cache / on-disk SVG), else `nil` after scheduling an asynchronous compile. `CALLBACK` is a function of one argument, OUTCOME, and is called exactly once for every request that returned `nil`: with `nil` once the SVG is ready, so the caller can re-query (`latex-to-svg-backend` again → now returns the image) and place it, or with a plist when the request ended without a picture; see [Failed compiles](#failed-compiles-and-the-fallback-engine). An equation compiled but requested with no `X-HEIGHT` returns `nil` and calls nothing (see `X-HEIGHT` below). Concurrent requests for the same equation are coalesced onto a single compile. At most `latex-to-svg-backend-jobs` compiles run at once; further compiles wait in a queue and start, oldest first, as running ones end.
 
-`(latex-to-svg-backend-cancel CALLBACK)` cancels the request made with `CALLBACK`, for example when a newer request for an edited equation replaces it. `CALLBACK` is compared with `eq`, so the caller makes one closure per request and keeps it. `CALLBACK` is not called, unless the request ended while `latex-to-svg-backend` ran: that call waits in a timer and still comes. A compile that no other request waits for is stopped: a queued one is taken off the queue, a running one has its process killed and its scratch directory deleted, and its slot goes to the next compile. A stopped compile records no failure, so a later request for the same `LATEX` compiles it again.
+`(latex-to-svg-backend-cancel CALLBACK)` cancels the request made with `CALLBACK`, for example when a newer request for an edited equation replaces it. `CALLBACK` is compared with `eq`, so the caller makes one closure per request and keeps it. `CALLBACK` is not called, unless the request ended while `latex-to-svg-backend` ran: that call waits in a timer and still comes. A compile that no other request waits for is stopped: a queued one is taken off the queue, a running one is killed and its scratch directory deleted. A LuaTeX worker still loading its preamble can return to its pool with its slot until delivery begins. A stopped compile records no failure, so a later request for the same `LATEX` compiles it again.
+
+For interactive editing, a front-end can cancel at every edit to favor the newest equation. Rapid edits can then cancel every preview before it finishes. Alternatively, keep the current request running, remember only the most recent edit, and submit it from the callback. This shows intermediate results but can delay the final preview.
 
 `ENGINE` is `latex` (the default, also `nil`), `ratex` or `texres`; see [Engines](#engines). Any other value signals an error. `FALLBACK` names an engine that typesets `LATEX` when `ENGINE` rejects it, and `QUIET` drops the warning a failed compile gives; see [Failed compiles](#failed-compiles-and-the-fallback-engine). `TENTATIVE` says a failure of this request is expected, as for an equation typeset at each pause while the user types it; see [Failed compiles](#failed-compiles-and-the-fallback-engine).
 
@@ -448,9 +450,60 @@ When the dump fails, the backend warns, naming the dump's log, and compiles no e
 
 `M-x latex-to-svg-backend-flush-format` is the manual escape hatch. Set `latex-to-svg-backend-precompile` to `nil` to disable it entirely.
 
+With a LuaTeX `latex-to-svg-backend-latex-program` (`lualatex`, `dvilualatex`) each process reads the full preamble. [Warm workers](#warm-luatex-workers) can do that work ahead of an edit. LuaTeX ignores the `%&` line, and a `.fmt` file dumped on top of `lualatex.fmt` does not keep the Lua state that packages set up as they load: `shellesc`, which `standalone` loads, redefines `\write` through a Lua table that is gone when the `.fmt` file is loaded. Under TeX Live 2026 the dump itself also fails, in `lua-uni-stage-tables.lua`.
+
 The `%&`-loaded `.fmt` approach is borrowed from the work of Karthik Chikmagalur (karthink) and TEC (tecosaur) on fast Org math preview. It started as karthink's proof-of-concept [`org-preview`](https://github.com/karthink/org-preview) (now archived); the `.fmt`-based `org-latex-preview` it grew into lives in a [fork of Org mode](https://code.tecosaur.net/tec/org-mode.git) and is not part of upstream Org.
 
 Preview size is computed from the font size the front-end passes; see [Size and baseline](#size-and-baseline). Earlier versions measured it per-frame with `image-size`, which proved unreliable on some ports (returning wildly different pixel sizes for the same undisplayed SVG) and made preview sizes non-deterministic — that measurement was removed in 0.2.2.
+
+### Warm LuaTeX workers
+
+For repeated edits with a costly preamble, opt in with
+
+```elisp
+(setq latex-to-svg-backend-latex-program "dvilualatex"
+      latex-to-svg-backend-warm-workers 1
+      latex-to-svg-backend-warm-workers-max 1)
+```
+
+The LaTeX engine must produce DVI for `dvisvgm`. Plain `lualatex` usually
+produces PDF. Warming begins after this configuration first stores a
+successful SVG. pdfTeX, RaTeX and texres keep their existing paths.
+
+A worker reads the preamble and waits at `\begin{document}`. It handles
+one equation and exits. There is no batching. Starting a replacement
+uses a compile slot when the queue is empty. A request can take over a
+matching warm-up or preempt an unrelated one. A ready worker consumes
+memory but holds no slot. Background work can be wasted when you stop
+editing. The first miss, a burst of new equations and edits faster than a
+warm-up can still take longer than a second.
+
+| Session option | Default | Purpose |
+|---|---:|---|
+| `latex-to-svg-backend-warm-workers` | 0 | Target per preamble, macros, files and launch context |
+| `latex-to-svg-backend-warm-workers-max` | 1 | Global cap on workers awaiting delivery |
+| `latex-to-svg-backend-warm-worker-startup-timeout` | 30 | Seconds to reach readiness |
+| `latex-to-svg-backend-warm-worker-claim-timeout` | 3 | Minimum deadline in seconds from startup, extended for slow preambles up to the startup limit |
+| `latex-to-svg-backend-warm-worker-ttl` | 300 | Seconds to keep an idle ready worker |
+
+Set either count to zero to disable warming. Use `M-x latex-to-svg-backend-flush-format`
+to clear workers and retry state immediately across all pools, or
+`M-x latex-to-svg-backend-invalidate-format` for the current preamble. Active requests
+finish. Invalidate after undeclared input, font or distribution changes.
+Refresh cached equations separately if their output has changed. The
+SVG keys are unchanged.
+
+On the test Mac a base worker took 371 ms and 177 MiB to prepare.
+With IBM Plex Sans and Plex Math it took 1.50 s and 515 MiB. With
+one compile slot and one worker, the Plex preview after a minute idle
+took 221 ms, down from 1,459 ms. For edits two seconds apart the
+median fell from 1,452 ms to 217 ms. At 250 ms intervals only two
+of forty edits finished, and the final edit still took 1,423 ms.
+
+Warming stays opt-in. In the [one-job measurements](dev/lualatex-warm-workers.md#phase-1-benchmark-results-2026-12-30)
+the first base preview took 583 ms with warming enabled and 543 ms
+with it disabled. The runs on a shared machine cannot establish how
+often opening a document or switching preambles will be slower.
 
 ## Troubleshooting
 
