@@ -4993,6 +4993,9 @@ OUTPUT dump.fmt\n" root base sty outside)))
                     ("./l2s-body-abc.tex:2: Bad\nl.2 ...foo" "Bad" 1 nil)
                     ("./l2s-body-abc.tex:4: Bad\nl.4 foo" "Bad" nil nil)
                     ("./nest.tex:2: Bad\nl.2 x" "Bad" nil nil)
+                    ("./noext:2: Bad\nl.2 x" "Bad" nil nil)
+                    ("../proj.d/noext:2: Bad\nl.2 x" "Bad" nil nil)
+                    ("/my proj.d/sub/noext:2: Bad\nl.2 x" "Bad" nil nil)
                     ("./l2s-worker-abc.tex:2: Bad\nl.2 x" "Bad" nil nil)
                     ("./l2s-body-def.tex:2: Bad\nl.2 x" "Bad" nil nil)
                     ("proj/l2s-body-abc.tex:2: Bad\nl.2 x" "Bad" nil nil)
@@ -5033,12 +5036,13 @@ OUTPUT dump.fmt\n" root base sty outside)))
 
 (ert-deftest warm-pool-two-slots ()
   (latex-to-svg-backend-tests--with-workers
-    (setq latex-to-svg-backend-jobs 2 latex-to-svg-backend-warm-workers 3 latex-to-svg-backend-warm-workers-max 2)
+    (setq latex-to-svg-backend-jobs 1 latex-to-svg-backend-warm-workers 3 latex-to-svg-backend-warm-workers-max 2)
     (let ((pool (latex-to-svg-backend-tests--context)))
       (latex-to-svg-backend--warm-prove pool)
       (advance 0)
       (let ((older (car latex-to-svg-backend--warm-workers)))
         (advance 1)
+        (setq latex-to-svg-backend-jobs 2)
         (latex-to-svg-backend--warm-want pool)
         (advance 0)
         (let ((younger (car latex-to-svg-backend--warm-workers)))
@@ -5171,6 +5175,73 @@ OUTPUT dump.fmt\n" root base sty outside)))
        (request "x") (advance 0))
      (should (= 2 (length outcomes)))
      (should-not (plist-get (cdar outcomes) :log)))))
+
+(ert-deftest warm-pool-reaches-target ()
+  ;; One slot starts the workers one after the other, four start them at
+  ;; once.  Either way each edit leaves the target number waiting.
+  (dolist (jobs '(1 4))
+    (latex-to-svg-backend-tests--seeded
+     (setq latex-to-svg-backend-jobs jobs
+           latex-to-svg-backend-warm-workers 2 latex-to-svg-backend-warm-workers-max 2)
+     (cl-labels ((settle ()
+                   (dotimes (_ 3)
+                     (dolist (worker (latex-to-svg-backend--warm-waiting))
+                       (when (eq 'warming (latex-to-svg-backend--ww-state worker))
+                         (latex-to-svg-backend-tests--ready worker)))
+                     (advance 0))))
+       (settle)
+       (dotimes (i 3)
+         (request (format "$t%d$" i))
+         (let ((claimed (gethash (latex-to-svg-backend--cache-key (format "$t%d$" i))
+                                 latex-to-svg-backend--processes)))
+           (latex-to-svg-backend-tests--succeed-latex
+            claimed (lambda () (car l2s-test-processes))))
+         (advance 0)
+         (settle)
+         (should (= 2 (length (latex-to-svg-backend--warm-waiting)))))
+       (should (= 3 (length outcomes)))
+       (should-not latex-to-svg-backend--running)))))
+
+(ert-deftest warm-pool-ready-exit-stops-refill ()
+  ;; A program that prints the marker and exits must not be started
+  ;; again and again while the pool is below its target.
+  (latex-to-svg-backend-tests--with-workers
+   (setq latex-to-svg-backend-jobs 1
+         latex-to-svg-backend-warm-workers 2 latex-to-svg-backend-warm-workers-max 2)
+   (latex-to-svg-backend--warm-prove (latex-to-svg-backend-tests--context))
+   (advance 0)
+   (dotimes (_ 5)
+     (when-let* ((worker (car latex-to-svg-backend--warm-workers)))
+       (latex-to-svg-backend-tests--ready worker)
+       (latex-to-svg-backend-tests--finish-fake-process
+        (latex-to-svg-backend--ww-process worker) 1))
+     (advance 0))
+   (should-not latex-to-svg-backend--warm-workers)
+   (should (= 1 (length l2s-test-processes)))))
+
+(ert-deftest warm-review-isolate-spawn-failure ()
+  ;; TeX disappears while the request is queued.  Its callback must see
+  ;; the present environment and options, not those of the request.
+  (latex-to-svg-backend-tests--seeded
+   (let (seen (root latex-to-svg-backend-cache-directory))
+     (request "$busy$" :engine 'ratex)
+     (let ((process-environment (cons "L2S_FIRST=yes" process-environment))
+           (latex-to-svg-backend-dvisvgm-program "dvisvgm-request")
+           (latex-to-svg-backend-metadata-prefix "REQUEST"))
+       (latex-to-svg-backend
+        "$q$" :quiet t
+        :callback (lambda (outcome)
+                    (push (list (plist-get outcome :kind) (plist-get outcome :program)
+                                (getenv "L2S_FIRST")
+                                latex-to-svg-backend-cache-directory
+                                latex-to-svg-backend-dvisvgm-program
+                                latex-to-svg-backend-metadata-prefix)
+                          seen))))
+     (setq l2s-test-missing '("dvilua-direct"))
+     (latex-to-svg-backend-tests--fail-ratex (car l2s-test-processes))
+     (should (equal seen (list (list 'setup "dvilua-direct" nil root
+                                     latex-to-svg-backend-dvisvgm-program "L2S"))))
+     (should-not latex-to-svg-backend--running))))
 
 (provide 'latex-to-svg-backend-tests)
 

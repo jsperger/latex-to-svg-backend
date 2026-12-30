@@ -350,6 +350,9 @@ be transferred.  Return a pair of worker and prior slot owner, or nil."
          (key (latex-to-svg-backend--ww-key w)) (cold (latex-to-svg-backend--ww-cold w))
          (state (latex-to-svg-backend--ww-state w)))
     (when owned (remhash key latex-to-svg-backend--processes))
+    ;; A program that prints the marker and exits must not be restarted
+    ;; until the pool reaches its target.
+    (when (eq state 'ready) (setf (latex-to-svg-backend--pool-want pool) nil))
     (unless (or (eq state 'ready) (eq reason 'stale)
                 (and key (not owned)) (not (latex-to-svg-backend--warm-live-p pool)))
       (latex-to-svg-backend--warm-retry pool
@@ -461,18 +464,27 @@ keeps old deadlines from acting on the next use of the same process."
         (latex-to-svg-backend--warm-discard victim 'evicted)
         t)))
 
+(defun latex-to-svg-backend--warm-below-target-p (pool)
+  (< (length (latex-to-svg-backend--warm-waiting pool)) latex-to-svg-backend-warm-workers))
+
 (defun latex-to-svg-backend--warm-refill ()
-  "Spend at most one opportunity per pool while demand leaves room."
+  "Fill each pool with an opportunity to its target while demand leaves room.
+An opportunity outlasts a wait for a free slot.  It ends once the
+target is met, or when no worker may be started."
   (latex-to-svg-backend--warm-reconcile)
   (dolist (pool latex-to-svg-backend--warm-pools)
-    (when (and (latex-to-svg-backend--pool-want pool) (not latex-to-svg-backend--queue) (latex-to-svg-backend--free-slot-p))
-      (setf (latex-to-svg-backend--pool-want pool) nil)
-      (when (and (latex-to-svg-backend--warm-live-p pool) (latex-to-svg-backend--warm-fresh-p pool)
-                 (< (length (latex-to-svg-backend--warm-waiting pool)) latex-to-svg-backend-warm-workers)
-                 (latex-to-svg-backend--warm-room-p pool))
+    (while (and (latex-to-svg-backend--pool-want pool) (not latex-to-svg-backend--queue) (latex-to-svg-backend--free-slot-p))
+      (if (not (and (latex-to-svg-backend--warm-live-p pool) (latex-to-svg-backend--warm-fresh-p pool)
+                    (latex-to-svg-backend--warm-below-target-p pool)
+                    (latex-to-svg-backend--warm-room-p pool)))
+          (setf (latex-to-svg-backend--pool-want pool) nil)
         (let ((w (latex-to-svg-backend--warm-make :pool pool :handler #'latex-to-svg-backend--warm-handle)))
           (push (latex-to-svg-backend--ww-owner w) latex-to-svg-backend--running)
-          (latex-to-svg-backend--warm-call pool (lambda () (latex-to-svg-backend--warm-start w (latex-to-svg-backend--pool-snapshot pool)))))))))
+          ;; A failed start drops the opportunity (see
+          ;; `latex-to-svg-backend--warm-retry').
+          (latex-to-svg-backend--warm-call pool (lambda () (latex-to-svg-backend--warm-start w (latex-to-svg-backend--pool-snapshot pool)))))
+        (unless (latex-to-svg-backend--warm-below-target-p pool)
+          (setf (latex-to-svg-backend--pool-want pool) nil))))))
 
 (defun latex-to-svg-backend--warm-defer ()
   (when (and (not latex-to-svg-backend--warm-refill-timer) (seq-some #'latex-to-svg-backend--pool-want latex-to-svg-backend--warm-pools))

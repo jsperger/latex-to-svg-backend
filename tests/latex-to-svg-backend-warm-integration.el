@@ -54,7 +54,7 @@
     "\\begin{align}a&=b\\\\c&=d\\end{align}"
     "\\begin{equation}x=1\\end{equation}\\typeout{L2S \\theequation}"
     "\\textcolor{red}{$x$}" "$x$% ignore" "\\text{café} $x$"
-    "$x+\n\\badcommand$" "\\begin{align}x&=y" "\\input{nest.tex}"))
+    "$x+\n\\badcommand$" "\\begin{align}x&=y" "\\input{nest.tex}" "\\input{noext}"))
 
 (defun latex-to-svg-backend-tests--render-one (doc)
   (let* ((done nil) outcome
@@ -110,7 +110,7 @@
                 (latex-to-svg-backend--warm-write (expand-file-name (latex-to-svg-backend--ww-body (car latex-to-svg-backend--warm-workers)) decoy)
                                                   "$q$\\end{document}\n")))
             (let ((result (latex-to-svg-backend-tests--render-one doc)))
-              (if (member doc '("$x+\n\\badcommand$" "\\begin{align}x&=y" "\\input{nest.tex}"))
+              (if (member doc '("$x+\n\\badcommand$" "\\begin{align}x&=y" "\\input{nest.tex}" "\\input{noext}"))
                   (should (= (length result) 3))
                 (should (= (length result) 2)))
               (push result results)))
@@ -137,6 +137,7 @@
     (unwind-protect
         (progn
           (latex-to-svg-backend--warm-write "nest.tex" "\\badnested\n")
+          (latex-to-svg-backend--warm-write "noext" "\\badnested\n")
           (latex-to-svg-backend--warm-write "body.tex" "$a+b$\n")
           (when decoy
             (setenv "TEXINPUTS" (concat default-directory path-separator)))

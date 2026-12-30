@@ -350,9 +350,10 @@ Process opportunities newest first. Count every undelivered worker, claimed
 or not, toward the target and the global cap, so a worker returned by a
 cancellation never makes one too many. Keep outstanding demand while waiting
 for a slot, consume it once the target is met, and drop it if blocked by the
-global cap with no eligible victim. A completed refill, eviction, TTL,
-preemption, return or flush creates no opportunity. Each request thus pays
-for at most one refill, and with no requests nothing starts. Only the
+global cap with no eligible victim or if a ready worker exits unexpectedly.
+A completed refill, eviction, TTL, preemption, return or flush creates no
+opportunity. Each request thus pays for at most one fill of its pool to the
+target, and with no requests nothing starts. Only the
 bounded retries below can restart a failed refill without another request.
 Drop empty pools with no outstanding work, retry or failure mark.
 This prevents an expired pool from recreating itself indefinitely.
@@ -693,6 +694,10 @@ emacs -Q -batch -L . -L dev -l dev/latex-to-svg-backend-benchmark.el \
 For Plex, load `tests/latex-to-svg-backend-warm-integration.el` instead
 of the benchmark file and bind `latex-to-svg-backend-preamble-packages`
 to `latex-to-svg-backend-tests--plex` around the call.
+
+The target-two rows predate a fix: a pool then never held more than one
+waiting worker, so they measure a target of one. Repeat them before
+drawing conclusions about target two.
 
 **Default decision.** Keep the target at zero. With one worker the Plex
 edit after a minute idle fell from 1,459 to 221 ms and the median of ten

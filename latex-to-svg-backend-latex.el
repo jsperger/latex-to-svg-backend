@@ -1010,7 +1010,11 @@ counted."
           (insert-file-contents log))
         (goto-char (point-min))
         (let ((pattern (if body-file
-                           "^\\(?:! \\|\\(.+\\.[[:alnum:]_-]+\\):\\([0-9]+\\): \\)\\(.*\\)$"
+                           ;; TeX names a file with no extension by its
+                           ;; path: `./', `../' or an absolute one.
+                           (concat "^\\(?:! \\|\\(.+\\.[[:alnum:]_-]+"
+                                   "\\|\\(?:\\.\\{0,2\\}\\|[[:alpha:]]:\\)/.+?\\)"
+                                   ":\\([0-9]+\\): \\)\\(.*\\)$")
                          "^! \\(.*\\)$")))
           (when (and (re-search-forward pattern nil t)
                      (not (string-prefix-p "I can't write on file"
@@ -1197,11 +1201,14 @@ The effective deadline scales with observed preamble load times."
     (setq toolchain (plist-put toolchain :program (plist-get (latex-to-svg-backend--pool-snapshot pool) :command)))
     (cl-labels ((start (worker)
                   (latex-to-svg-backend--with-requester buffer
-                    (latex-to-svg-backend--warm-call pool
-                                                     (lambda ()
-                                                       (let ((latex-to-svg-backend-dvisvgm-program converter)
-                                                             (latex-to-svg-backend-metadata-prefix prefix))
-                                                         (latex-to-svg-backend--compile key latex metadata inputs toolchain pool worker))))))
+                    ;; Only the setup reads the snapshot.  The chain can end
+                    ;; at once and call back, so it runs outside.
+                    (funcall
+                     (latex-to-svg-backend--warm-call pool
+                                                      (lambda ()
+                                                        (let ((latex-to-svg-backend-dvisvgm-program converter)
+                                                              (latex-to-svg-backend-metadata-prefix prefix))
+                                                          (latex-to-svg-backend--compile key latex metadata inputs toolchain pool worker)))))))
                 (cold () (start nil)))
       (latex-to-svg-backend--schedule
        key (lambda ()
@@ -1236,7 +1243,9 @@ sidecar alongside the FINAL captured from the log (see
 TOOLCHAIN is the plist of
 `latex-to-svg-backend--latex-toolchain', nil meaning that one; another
 engine that compiles with LaTeX passes its own.  CONTEXT holds the
-launch snapshot for LuaTeX, and WORKER is a claimed process.
+launch snapshot for LuaTeX, and WORKER is a claimed process.  With
+CONTEXT, start no process: return a function of no arguments that does,
+to be called outside the bindings of the snapshot.
 
 LATEX is placed verbatim in the document body (the caller supplies
 valid body LaTeX and chooses inline vs display via delimiters).
@@ -1321,7 +1330,11 @@ A theme change therefore re-tints from cache without recompiling."
           (let ((coding-system-for-write 'utf-8-unix))
             (with-temp-file tex
               (insert head (latex-to-svg-backend--latex-body toolchain latex)))))
-        (latex-to-svg-backend--run-process-chain
+        ;; With CONTEXT, evaluate the arguments under its bindings and
+        ;; leave the call to the caller, outside them.
+        (funcall
+         (if context #'apply-partially #'funcall)
+         #'latex-to-svg-backend--run-process-chain
          key dir output-buffer
          (cons (list 'latex
                      ;; TeX reads its command line as a line of input, and the
