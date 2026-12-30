@@ -351,7 +351,7 @@ written by 0.18.1 or older has no stamp, so it does not hold."
      :message (plist-get record :message)
      :line (plist-get record :line)
      :column (plist-get record :column)
-     :key key)))
+     :key (unless (plist-get record :no-log) key))))
 
 (defun latex-to-svg-backend--fall-back (latex fallback metadata waiter inputs)
   "Take WAITER's request for LATEX over to the engine FALLBACK.
@@ -597,7 +597,7 @@ Call within the target buffer: the engines read their options there (see
            ((null fallback)
             (unless quiet
               (latex-to-svg-backend--report-failure
-               key latex engine (plist-get failure :message)))
+               key latex engine (plist-get failure :message) (plist-get failure :log)))
             (latex-to-svg-backend--call-back callback failure)
             nil)
            (t

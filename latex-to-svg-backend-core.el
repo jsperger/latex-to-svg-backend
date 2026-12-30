@@ -965,7 +965,7 @@ process only."
      :sentinel sentinel)))
 
 (defun latex-to-svg-backend--run-process-chain
-    (key dir output-buffer stages done &optional wrap)
+    (key dir output-buffer stages done &optional launch)
   "Run STAGES sequentially in DIR, logging to OUTPUT-BUFFER, then call DONE.
 KEY is the content key of the compile: the process of the stage that
 runs is in `latex-to-svg-backend--processes' under KEY.
@@ -973,8 +973,9 @@ Each element of STAGES is (NAME COMMAND OUTPUT-FILE ENVIRONMENT), where
 COMMAND is an argv list passed directly to `make-process' and the
 optional ENVIRONMENT is as for `latex-to-svg-backend--start-process'.
 An optional fifth field adopts a running process by accepting its
-completion sentinel.  WRAP takes a stage name and a sentinel and
-returns a sentinel restoring the launch context.
+completion sentinel.  LAUNCH, if given, replaces
+`latex-to-svg-backend--start-process' for new stages, leaving callbacks
+outside the launch context.
 Each stage's terminal status, exit status, and sentinel event are logged to
 OUTPUT-BUFFER.  A stage succeeds only when it exits with status zero
 and OUTPUT-FILE exists.  DONE is called once with non-nil on complete
@@ -1001,7 +1002,7 @@ deletes DIR and does not call DONE."
                          (car remaining))
                         (adopt (car extra))
                         (settled nil)
-                        (handle
+                        (sentinel
                          (lambda (process event)
                            (let ((status (process-status process)))
                              (when (and (not settled)
@@ -1046,14 +1047,13 @@ deletes DIR and does not call DONE."
                                     ((and (eq status 'exit)
                                           (not (zerop exit-status)))
                                      (funcall done nil (cons stage exit-status)))
-                                    (t (funcall done nil)))))))))
-                        (sentinel (if wrap (funcall wrap stage handle) handle)))
+                                    (t (funcall done nil))))))))))
              (if adopt
                  (funcall adopt sentinel)
                (condition-case err
                    (puthash key
-                            (latex-to-svg-backend--start-process stage command dir output-buffer
-                                                                 sentinel environment)
+                            (funcall (or launch #'latex-to-svg-backend--start-process)
+                                     stage command dir output-buffer sentinel environment)
                             latex-to-svg-backend--processes)
                  (file-missing
                   (latex-to-svg-backend--append-process-log
@@ -1226,29 +1226,28 @@ to call."
       (delete-process process)
       (latex-to-svg-backend--compile-done key))))
 
-(defun latex-to-svg-backend--report-failure (key latex engine &optional message no-log)
+(defun latex-to-svg-backend--report-failure (key latex engine &optional message log)
   "Warn that ENGINE could not compile LATEX, whose content key is KEY.
 Once per equation per buffer, in the current buffer, the one that
 requested it (see `latex-to-svg-backend--warn').  MESSAGE is the
 failure's (see `latex-to-svg-backend--failure'), or nil.  The warning
-links to KEY's saved log unless NO-LOG is set."
-  (let ((log (unless no-log (latex-to-svg-backend--log-file key))))
-    (when (latex-to-svg-backend--warn
-           (concat "compile failed/" key)
-           (format "%s compile failed for: %s%s\nSee log: %s"
-                   (latex-to-svg-backend--engine-name engine)
-                   (truncate-string-to-width latex 60 nil nil t)
-                   (if message (concat "\n" message) "")
-                   (if (and log (file-exists-p log)) log "(no log available)")))
-      (when (and (and log (file-exists-p log)) (get-buffer "*Warnings*"))
-        (with-current-buffer "*Warnings*"
-          (let ((inhibit-read-only t))
-            (goto-char (point-max))
-            (save-excursion
-              (when (search-backward log nil t)
-                (make-text-button (point) (+ (point) (length log))
-                                  'action (lambda (_) (find-file log))
-                                  'help-echo "Open the compile log")))))))))
+links to the saved LOG when available."
+  (when (latex-to-svg-backend--warn
+         (concat "compile failed/" key)
+         (format "%s compile failed for: %s%s\nSee log: %s"
+                 (latex-to-svg-backend--engine-name engine)
+                 (truncate-string-to-width latex 60 nil nil t)
+                 (if message (concat "\n" message) "")
+                 (if (and log (file-exists-p log)) log "(no log available)")))
+    (when (and (and log (file-exists-p log)) (get-buffer "*Warnings*"))
+      (with-current-buffer "*Warnings*"
+        (let ((inhibit-read-only t))
+          (goto-char (point-max))
+          (save-excursion
+            (when (search-backward log nil t)
+              (make-text-button (point) (+ (point) (length log))
+                                'action (lambda (_) (find-file log))
+                                'help-echo "Open the compile log"))))))))
 
 (defun latex-to-svg-backend--report-missing-program (engine program)
   "Warn that ENGINE could not run PROGRAM, because it is not found.
@@ -1336,7 +1335,7 @@ That is when FILE exists and its modification time is MTIME."
   "Record in KEY's `.eld' sidecar that the formula failed to compile.
 FAILURE is the plist of `latex-to-svg-backend--failure'.  The record is
 `(:failed t . FAILURE)' without `:log' and `:program', followed by
-STAMP: the log is found from KEY when the record is read, and a
+STAMP.  The log is found from KEY unless `:no-log' is set, and a
 recorded failure is the formula's, so no program is missing.  STAMP is
 the plist of (NAME . MTIME) pairs (see
 `latex-to-svg-backend--file-stamp') of the engine's program and of the
@@ -1363,23 +1362,52 @@ of the equation."
                                  :message (plist-get failure :message)
                                  :line (plist-get failure :line)
                                  :column (plist-get failure :column))
+                           (unless (plist-get failure :log) '(:no-log t))
                            stamp)
                    (current-buffer)))))
     (file-error
      (latex-to-svg-backend--warn-waiters
       key "recording a failed compile"
-      (format "Cannot record the failed compile in %s: %s.
+      (format "Cannot record the failed compile: %s.
 The equation is compiled again on every request.  %s"
-              (latex-to-svg-backend--meta-file key) (error-message-string err)
+              (error-message-string err)
               (latex-to-svg-backend--cache-fix))))))
 
+(defun latex-to-svg-backend--save-compile-log (key dir process-output)
+  "Save diagnostics from DIR and PROCESS-OUTPUT for KEY and return the path."
+  (condition-case err
+      (let* ((log-src (expand-file-name "equation.log" dir))
+             (log-dst (latex-to-svg-backend--log-file key))
+             (have-tex-log (file-exists-p log-src))
+             (have-output (not (string-empty-p (or process-output "")))))
+        (when (or have-tex-log have-output)
+          (let ((coding-system-for-read 'raw-text)
+                (coding-system-for-write 'raw-text))
+            (with-temp-file log-dst
+              (when have-tex-log
+                (insert-file-contents log-src)
+                (goto-char (point-max))
+                (unless (bolp)
+                  (insert "\n")))
+              (when have-output
+                (when have-tex-log
+                  (insert "\n--- process output ---\n"))
+                (insert process-output)))))
+        (and (or have-tex-log have-output) log-dst))
+    (file-error
+     (latex-to-svg-backend--warn-waiters key "saving compile log"
+                                         (format "Cannot save compile log: %s"
+                                                 (error-message-string err)))
+     nil)))
+
 (defun latex-to-svg-backend--compile-failed
-    (key latex dir &optional process-output engine fault exit stamp)
+    (key latex dir &optional process-output engine fault exit stamp root)
   "Handle a failed compile of LATEX by ENGINE for KEY.
 DIR is the scratch directory containing equation.log when LaTeX
 created one.  PROCESS-OUTPUT is the captured stdout and stderr from
 the engine's processes.  A persistent log containing the
-available diagnostics is written to the cache directory.
+available diagnostics is written to the cache directory.  ROOT, if
+non-nil, selects the cache captured by the request for those writes.
 
 FAULT non-nil says the engine rejected the formula itself, so
 compiling it again would fail again.  It is the plist (:message MESSAGE
@@ -1413,78 +1441,50 @@ program that was not found, if any.
 The log is copied byte-for-byte (`raw-text' in and out): a TeX log
 echoing an unencodable Unicode character would otherwise make
 `write-region' prompt for a coding system from a background compile."
-  (let ((saved-key
-         (condition-case err
-             (let* ((log-src (expand-file-name "equation.log" dir))
-                    (log-dst (latex-to-svg-backend--log-file key))
-                    (have-tex-log (file-exists-p log-src))
-                    (have-output (not (string-empty-p (or process-output "")))))
-               (when (or have-tex-log have-output)
-                 (let ((coding-system-for-read 'raw-text)
-                       (coding-system-for-write 'raw-text))
-                   (with-temp-file log-dst
-                     (when have-tex-log
-                       (insert-file-contents log-src)
-                       (goto-char (point-max))
-                       (unless (bolp)
-                         (insert "\n")))
-                     (when have-output
-                       (when have-tex-log
-                         (insert "\n--- process output ---\n"))
-                       (insert process-output)))))
-               key)
-           (file-error
-            (latex-to-svg-backend--warn-waiters key "saving compile log"
-                                                (format "Cannot save compile log: %s"
-                                                        (error-message-string err)))
-            nil))))
-    (let* ((missing (and (stringp (cdr exit)) (cdr exit)))
-           (fault (and (not missing) fault))
-           (outcome
-            (cond
-             (missing
-              (latex-to-svg-backend--failure
-               'setup engine
-               :message (latex-to-svg-backend--missing-program-message
-                         engine missing)
-               :key saved-key :program missing))
-             (fault
-              (apply #'latex-to-svg-backend--failure 'formula engine
-                     :key saved-key fault))
-             (t
-              (latex-to-svg-backend--failure
-               'setup engine
-               :message (latex-to-svg-backend--setup-message engine exit)
-               :key saved-key)))))
-      (when (and fault (not (latex-to-svg-backend--tentative-p key)))
-        (latex-to-svg-backend--record-failure key outcome stamp))
-      (dolist (waiter (gethash key latex-to-svg-backend--pending))
-        (let ((fallback (plist-get waiter :fallback))
-              (buffer (plist-get waiter :buffer)))
-          (cond
-           ((and fault fallback)
-            ;; The fallback's own waiter has none, so a failure there is
-            ;; reported instead of falling back again.  Its callback is
-            ;; called when the fallback ends.
-            (condition-case fb-err
-                (latex-to-svg-backend--with-requester buffer
-                  (funcall fallback
-                           (plist-put (copy-sequence waiter) :fallback nil)))
-              (error
-               (message "latex-to-svg-backend: fallback error: %S" fb-err)
-               (latex-to-svg-backend--call-back
-                (plist-get waiter :callback) outcome))))
-           (t
-            (when (buffer-live-p buffer)
+  (let* ((missing (and (stringp (cdr exit)) (cdr exit)))
+         (fault (and (not missing) fault))
+         (outcome
+          (let* ((latex-to-svg-backend-cache-directory (or root latex-to-svg-backend-cache-directory))
+                 (log (latex-to-svg-backend--save-compile-log key dir process-output))
+                 (result
+                  (cond
+                   (missing
+                    (latex-to-svg-backend--failure
+                     'setup engine :message (latex-to-svg-backend--missing-program-message engine missing)
+                     :log log :program missing))
+                   (fault (apply #'latex-to-svg-backend--failure 'formula engine :log log fault))
+                   (t (latex-to-svg-backend--failure
+                       'setup engine :message (latex-to-svg-backend--setup-message engine exit) :log log)))))
+            (when (and fault (not (latex-to-svg-backend--tentative-p key)))
+              (latex-to-svg-backend--record-failure key result stamp))
+            result)))
+    (dolist (waiter (gethash key latex-to-svg-backend--pending))
+      (let ((fallback (plist-get waiter :fallback))
+            (buffer (plist-get waiter :buffer)))
+        (cond
+         ((and fault fallback)
+          ;; The fallback's own waiter has none, so a failure there is
+          ;; reported instead of falling back again.  Its callback is
+          ;; called when the fallback ends.
+          (condition-case fb-err
               (latex-to-svg-backend--with-requester buffer
-                (cond
-                 (missing
-                  (latex-to-svg-backend--report-missing-program engine missing))
-                 ((not (plist-get waiter :quiet))
-                  (latex-to-svg-backend--report-failure
-                   key latex engine (plist-get outcome :message) (null saved-key))))))
-            (latex-to-svg-backend--call-back
-             (plist-get waiter :callback) outcome))))))))
+                (funcall fallback
+                         (plist-put (copy-sequence waiter) :fallback nil)))
+            (error
+             (message "latex-to-svg-backend: fallback error: %S" fb-err)
+             (latex-to-svg-backend--call-back
+              (plist-get waiter :callback) outcome))))
+         (t
+          (when (buffer-live-p buffer)
+            (latex-to-svg-backend--with-requester buffer
+              (cond
+               (missing
+                (latex-to-svg-backend--report-missing-program engine missing))
+               ((not (plist-get waiter :quiet))
+                (latex-to-svg-backend--report-failure
+                 key latex engine (plist-get outcome :message) (plist-get outcome :log))))))
+          (latex-to-svg-backend--call-back
+           (plist-get waiter :callback) outcome)))))))
 
 ;;;; Cache maintenance (garbage collection)
 

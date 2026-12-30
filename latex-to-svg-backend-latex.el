@@ -967,9 +967,8 @@ Called on a successful compile, before DIR is cleaned up."
           (file-error
            (latex-to-svg-backend--warn-waiters
             key "writing compile metadata"
-            (format "Cannot write %s: %s.
+            (format "Cannot write compile metadata: %s.
 The equation's number is lost.  %s"
-                    (latex-to-svg-backend--meta-file key)
                     (error-message-string err)
                     (latex-to-svg-backend--cache-fix)))))))))
 
@@ -1211,19 +1210,21 @@ The effective deadline scales with observed preamble load times."
              (cold))
        'latex (latex-to-svg-backend--warm-dispatch pool (lambda (w) (latex-to-svg-backend--warm-claim w key #'cold #'start)))))))
 
-(defun latex-to-svg-backend--latex-wrap (pool worker)
-  (let ((start (funcall latex-to-svg-backend--warm-now-function))
-        (prefix latex-to-svg-backend-metadata-prefix))
-    (lambda (stage handle)
-      (lambda (proc event)
-        (latex-to-svg-backend--warm-call pool
-                                         (lambda ()
-                                           (let ((latex-to-svg-backend-metadata-prefix prefix))
-                                             (when (and (not worker) (eq stage 'latex)
-                                                        (memq (process-status proc) '(exit signal))
-                                                        (memq pool latex-to-svg-backend--warm-pools))
-                                               (setf (latex-to-svg-backend--pool-cold-time pool) (- (funcall latex-to-svg-backend--warm-now-function) start)))
-                                             (funcall handle proc event))))))))
+(defun latex-to-svg-backend--latex-launch (pool)
+  "Launch each new stage in POOL's environment, keeping sentinels outside it."
+  (lambda (stage command dir buffer handle environment)
+    (let* ((start (funcall latex-to-svg-backend--warm-now-function))
+           (sentinel
+            (if (not (eq stage 'latex)) handle
+              (lambda (proc event)
+                (when (and (memq (process-status proc) '(exit signal))
+                           (memq pool latex-to-svg-backend--warm-pools))
+                  (setf (latex-to-svg-backend--pool-cold-time pool)
+                        (- (funcall latex-to-svg-backend--warm-now-function) start)))
+                (funcall handle proc event)))))
+      (latex-to-svg-backend--warm-call
+       pool (lambda ()
+              (latex-to-svg-backend--start-process stage command dir buffer sentinel environment))))))
 
 (defun latex-to-svg-backend--compile
     (key latex &optional metadata inputs toolchain context worker)
@@ -1279,6 +1280,8 @@ A theme change therefore re-tints from cache without recompiling."
                    (gethash (latex-to-svg-backend--format-key preamble program)
                             latex-to-svg-backend--format-stamps)))
              (store (plist-get toolchain :store))
+             (root (and context latex-to-svg-backend-cache-directory))
+             (prefix latex-to-svg-backend-metadata-prefix)
              (dir (if worker (latex-to-svg-backend--ww-dir worker) (latex-to-svg-backend--scratch-dir)))
              (tex (expand-file-name "equation.tex" dir))
              (output (expand-file-name (plist-get toolchain :output) dir))
@@ -1356,7 +1359,9 @@ A theme change therefore re-tints from cache without recompiling."
                      (progn
                        (when context (latex-to-svg-backend--warm-prove context))
                        ;; Capture compile metadata before DIR is cleaned up.
-                       (latex-to-svg-backend--write-metadata key dir metadata)
+                       (let ((latex-to-svg-backend-cache-directory (or root latex-to-svg-backend-cache-directory))
+                             (latex-to-svg-backend-metadata-prefix (if context prefix latex-to-svg-backend-metadata-prefix)))
+                         (latex-to-svg-backend--write-metadata key dir metadata))
                        (latex-to-svg-backend--notify-pending key))
                    (let ((fault (and (eq (car exit) 'latex)
                                      (latex-to-svg-backend--latex-formula-error
@@ -1367,12 +1372,12 @@ A theme change therefore re-tints from cache without recompiling."
                       (plist-get toolchain :engine) fault exit
                       (and fault
                            (latex-to-svg-backend--toolchain-stamp
-                            binary format-stamp)))))
+                            binary format-stamp)) root)))
                (latex-to-svg-backend--compile-done key)
                (when (buffer-live-p output-buffer)
                  (kill-buffer output-buffer))
                (funcall cleanup))))
-         (when context (latex-to-svg-backend--latex-wrap context worker)))))))
+         (when context (latex-to-svg-backend--latex-launch context)))))))
 
 (defun latex-to-svg-backend--warn-obsolete-alias (alias)
   "Warn that ALIAS, an obsolete alias, is set.

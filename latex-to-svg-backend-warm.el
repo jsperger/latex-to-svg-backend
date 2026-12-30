@@ -26,7 +26,7 @@
                (:conc-name latex-to-svg-backend--ww-))
   pool (owner (make-symbol "warm")) (state 'warming) handler
   process dir buffer main body token (scan 1) start deadline expires
-  startup timer claim key cold deliver text sentinel pending-exit reason)
+  startup timer claim key cold deliver text sentinel pending-exit reason overdue)
 
 (defun latex-to-svg-backend--warm-event (worker event &optional reason)
   (when latex-to-svg-backend--warm-event-function
@@ -284,8 +284,12 @@ be transferred.  Return a pair of worker and prior slot owner, or nil."
         (pcase (latex-to-svg-backend--ww-state w)
           ('ready (setq ready w))
           ('warming
-           (when (< now (min (latex-to-svg-backend--ww-deadline w) (+ (latex-to-svg-backend--ww-start w) (latex-to-svg-backend--warm-limit pool))))
-             (setq warming w)))))
+           ;; A slow cold fallback can raise the estimate.  Once overdue,
+           ;; this worker stays ineligible until its marker arrives.
+           (unless (latex-to-svg-backend--ww-overdue w)
+             (if (< now (min (latex-to-svg-backend--ww-deadline w) (+ (latex-to-svg-backend--ww-start w) (latex-to-svg-backend--warm-limit pool))))
+                 (setq warming w)
+               (setf (latex-to-svg-backend--ww-overdue w) t))))))
       (cond ((and free ready) (cons ready nil))
             (warming (cons warming (latex-to-svg-backend--ww-owner warming)))))))
 
@@ -370,7 +374,7 @@ be transferred.  Return a pair of worker and prior slot owner, or nil."
       (latex-to-svg-backend--warm-unclaim w)
       (if (and (latex-to-svg-backend--warm-live-p (latex-to-svg-backend--ww-pool w)) (latex-to-svg-backend--free-slot-p) (not latex-to-svg-backend--queue))
           (progn
-            (setf (latex-to-svg-backend--ww-state w) 'warming)
+            (setf (latex-to-svg-backend--ww-state w) 'warming (latex-to-svg-backend--ww-overdue w) t)
             (push (latex-to-svg-backend--ww-owner w) latex-to-svg-backend--running))
         (latex-to-svg-backend--warm-retire w 'overdue))
       (latex-to-svg-backend--warm-fallback key cold 'overdue))))
@@ -419,7 +423,12 @@ keeps old deadlines from acting on the next use of the same process."
     (if (not (condition-case nil
                  (progn (latex-to-svg-backend--warm-send w (latex-to-svg-backend--ww-text w) sentinel) t)
                (error nil)))
-        (latex-to-svg-backend--warm-fail w 'handoff)
+        (if (latex-to-svg-backend--warm-owned-p w)
+            (latex-to-svg-backend--warm-fail w 'handoff)
+          ;; Cancellation killed the pipe during delivery.  The equation
+          ;; already gave up its slot.  Refill without replay or backoff.
+          (latex-to-svg-backend--warm-retire w 'cancelled)
+          (latex-to-svg-backend--warm-want pool))
       (setf (latex-to-svg-backend--ww-state w) 'running)
       (when (latex-to-svg-backend--warm-live-p pool) (setf (latex-to-svg-backend--pool-sends pool) 0))
       (latex-to-svg-backend--warm-event w 'delivery)
