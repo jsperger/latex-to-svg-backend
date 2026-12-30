@@ -237,14 +237,6 @@ engine runs in each mode.  Emacs is busy until it finishes."
             (kill-buffer buffer)
             (delete-directory default-directory t))))))
 
-(defun latex-to-svg-backend-benchmark--template (inputs token body)
-  (concat "\\def\\latextosvgbackendwait{\\directlua{io.write(string.char(10), \""
-          token "\", string.char(10)) io.stdout:flush() if io.read(\"l\") == nil then os.exit(1) end}\\input{"
-          body "}}\n" (plist-get inputs :preamble) "\n"
-          (unless (string-empty-p (plist-get inputs :macros))
-            (concat (plist-get inputs :macros) "\n"))
-          "\\begin{document}\n\\latextosvgbackendwait\n"))
-
 (defun latex-to-svg-backend-benchmark-warm-probe (&optional eof)
   "Measure one waiting process, or test EOF without delivery."
   (let* ((setup (latex-to-svg-backend-benchmark-prepare-fonts))
@@ -258,7 +250,7 @@ engine runs in each mode.  Emacs is busy until it finishes."
          process start ready rss sent tex)
     (unwind-protect
         (progn
-          (latex-to-svg-backend-benchmark--write main (latex-to-svg-backend-benchmark--template (latex-to-svg-backend--latex-inputs) token body))
+          (latex-to-svg-backend-benchmark--write main (latex-to-svg-backend--warm-template (latex-to-svg-backend--latex-inputs) token body))
           (setq start (float-time)
                 process (latex-to-svg-backend--start-process
                          'probe (list "dvilualatex" "-interaction=nonstopmode"
@@ -286,7 +278,7 @@ engine runs in each mode.  Emacs is busy until it finishes."
                              (not (file-exists-p "equation.dvi")))
                   (error "Unexpected EOF outcome"))
                 'eof)
-            (latex-to-svg-backend-benchmark--write body (concat "$x$\n" (plist-get chain :suffix) "\\end{document}\n"))
+            (latex-to-svg-backend-benchmark--write body (latex-to-svg-backend--latex-body chain "$x$"))
             (setq sent (float-time))
             (process-send-string process "go\n")
             (latex-to-svg-backend-benchmark--exit process 30 "equation.dvi")

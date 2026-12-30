@@ -48,7 +48,7 @@ jobs:
       - name: Byte-compile, warnings as errors
         run: |
           emacs -Q -batch -L . -L dev --eval '(setq byte-compile-error-on-warn t)' \
-            -f batch-byte-compile latex-to-svg-backend-core.el \
+            -f batch-byte-compile latex-to-svg-backend-core.el latex-to-svg-backend-warm.el \
             latex-to-svg-backend-latex.el latex-to-svg-backend-ratex.el \
             latex-to-svg-backend-texres.el latex-to-svg-backend.el \
             tests/latex-to-svg-backend-tests.el \
@@ -68,6 +68,7 @@ jobs:
             (setq checkdoc-force-docstrings-flag nil)
             (setq checkdoc-verb-check-experimental-flag nil)
             (dolist (file (quote ("latex-to-svg-backend-core.el"
+                                  "latex-to-svg-backend-warm.el"
                                   "latex-to-svg-backend-latex.el"
                                   "latex-to-svg-backend-ratex.el"
                                   "latex-to-svg-backend-texres.el"

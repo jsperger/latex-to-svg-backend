@@ -32,6 +32,7 @@
 
 (require 'latex-to-svg-backend-core)
 (require 'project)
+(require 'latex-to-svg-backend-warm)
 
 (defgroup latex-to-svg-backend-latex nil
   "The LaTeX engine of `latex-to-svg-backend': `latex' + `dvisvgm'."
@@ -1117,6 +1118,10 @@ equation's font (`latex-to-svg-backend--latex-x-height-mark')."
                  (latex-to-svg-backend--move-to-cache
                   (expand-file-name "equation.svg" dir) svg))))
 
+(defun latex-to-svg-backend--latex-body (toolchain latex)
+  (concat (plist-get toolchain :prefix) latex "\n"
+          (plist-get toolchain :suffix) "\\end{document}\n"))
+
 (defun latex-to-svg-backend--compile
     (key latex &optional metadata inputs toolchain)
   "Asynchronously compile LATEX to the color-independent cache SVG for KEY.
@@ -1189,9 +1194,9 @@ A theme change therefore re-tints from cache without recompiling."
                            (if (string-empty-p macros)
                                ""
                              (concat macros "\n"))
-                           "\\begin{document}\n"
-                           (plist-get toolchain :prefix)))
-             (offset (seq-count (lambda (c) (eq c ?\n)) head))
+                           "\\begin{document}\n"))
+             (offset (seq-count (lambda (c) (eq c ?\n))
+                                (concat head (plist-get toolchain :prefix))))
              (cleanup (lambda () (delete-directory dir t)))
              (output-buffer (generate-new-buffer
                              (format " *latex-to-svg-backend-%s*" key))))
@@ -1207,15 +1212,7 @@ A theme change therefore re-tints from cache without recompiling."
         ;; (`--compile-failed'), but this file carries the user's own math.
         (let ((coding-system-for-write 'utf-8-unix))
           (with-temp-file tex
-            (insert head
-                    ;; LATEX is inserted verbatim: it already carries its own
-                    ;; math delimiters / environment (chosen by the
-                    ;; front-end), which also decide inline vs display sizing.
-                    ;; A newline after it, so that a `%' comment at the end of
-                    ;; LATEX does not hide the suffix.
-                    latex "\n"
-                    (or (plist-get toolchain :suffix) "")
-                    "\\end{document}\n")))
+            (insert head (latex-to-svg-backend--latex-body toolchain latex))))
         (latex-to-svg-backend--run-process-chain
          key dir output-buffer
          (cons (list 'latex

@@ -150,24 +150,24 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 `latex-to-svg-backend-latex.el`, the offline tests, the probe and
 `.github/workflows/ci.yml`.
 
-- [ ] Add `latex-to-svg-backend-warm.el` to CI's byte-compile and
+- [x] Add `latex-to-svg-backend-warm.el` to CI's byte-compile and
   checkdoc lists in the same commit that creates it.
-- [ ] Extend `--with-fake-processes` in the test namespace to inject filter
+- [x] Extend `--with-fake-processes` in the test namespace to inject filter
   chunks, capture stdin, signal send errors and advance fake timers.
   Keep synchronous deletion and allow a saved sentinel to fire twice.
   The fake process is a vector, so stub `process-put` and `process-get` too.
   Isolate all pool tables, process maps and timers per test.
-- [ ] Add `warm-protocol-split` and `warm-protocol-timeout`. Split the marker
+- [x] Add `warm-protocol-split` and `warm-protocol-timeout`. Split the marker
   at every byte. Assert zero transitions before the last newline, one
   after duplicate markers, complete preserved output and one timeout
   after 30 s without a marker. Check EOF, missing binary and failed writes.
   Assert that a claim before readiness writes nothing, and that the marker
   then writes the generated body and sends the line, in that order.
-- [ ] Add `warm-protocol-paths`. Generate a fresh 16-digit hexadecimal ID
+- [x] Add `warm-protocol-paths`. Generate a fresh 16-digit hexadecimal ID
   per worker. Assert distinct names across two workers, the exact argv
   path `./l2s-worker-ID.tex`, `\input{./l2s-body-ID.tex}` in the main
   file, `L2S-READY-ID` as the marker and an unchanged SVG key.
-- [ ] Define `--warm-worker` as a struct with pool generation, state,
+- [x] Define `--warm-worker` as a struct with pool generation, state,
   owner, process, directory, both relative paths, buffer, token, scan
   position, deadlines, timers and event handler. Implement `--warm-start (worker context)`,
   `--warm-filter (process chunk)`, `--warm-sentinel (process event)` and
@@ -176,7 +176,7 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   `kill-emacs-hook`. Report each start, claim, delivery, return and
   retirement to `--warm-event-function`.
   Install the filter at spawn and append chunks without inserting newlines.
-- [ ] Factor `--latex-body (toolchain latex)` returning PREFIX, LATEX, a
+- [x] Factor `--latex-body (toolchain latex)` returning PREFIX, LATEX, a
   newline, SUFFIX and `\end{document}`, shared by both writers. Verify byte
   equality with the current cold body, including empty prefix, trailing
   comment and non-ASCII input. Rerun `warm-protocol` and `warm-probe` using
