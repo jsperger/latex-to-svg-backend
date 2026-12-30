@@ -901,6 +901,7 @@ hatch for a stale `.fmt' file the stamp missed — a TeX toolchain
 upgrade or an update of the distribution is handled on its own (see
 `latex-to-svg-backend--format-stamp'), so this is rarely needed."
   (interactive)
+  (latex-to-svg-backend--warm-reset)
   (clrhash latex-to-svg-backend--format-stamps)
   (let ((dir (expand-file-name "fmt" (latex-to-svg-backend--cache-dir))))
     (when (file-directory-p dir)
@@ -920,6 +921,7 @@ for it, so the next compile dumps it again.  Other preambles'
 `.fmt' files stay (see `latex-to-svg-backend-flush-format')."
   (interactive)
   (let ((preamble (latex-to-svg-backend--preamble)))
+    (latex-to-svg-backend--warm-reset preamble)
     (dolist (program (delete-dups
                       (mapcar #'funcall latex-to-svg-backend--format-programs)))
       (let* ((fkey (latex-to-svg-backend--format-key preamble program))
@@ -1117,6 +1119,65 @@ equation's font (`latex-to-svg-backend--latex-x-height-mark')."
         :store (lambda (dir svg)
                  (latex-to-svg-backend--move-to-cache
                   (expand-file-name "equation.svg" dir) svg))))
+
+
+
+;;;; Speculative LuaTeX workers
+
+(defcustom latex-to-svg-backend-warm-workers 0
+  "Target number of waiting LuaTeX workers per preamble and launch context.
+Zero disables warming.  A worker is started only after a successful
+DVI render and may consume hundreds of megabytes."
+  :type 'natnum :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-workers-max 1
+  "Maximum number of undelivered workers across all pools.
+Zero disables warming.  Active requests finish when this is lowered."
+  :type 'natnum :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-worker-startup-timeout 30
+  "Seconds allowed for a worker to reach its readiness marker."
+  :type 'number :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-worker-claim-timeout 3
+  "Minimum seconds from startup before abandoning a slow claim.
+The effective deadline scales with observed preamble load times."
+  :type 'number :group 'latex-to-svg-backend-latex)
+
+(defcustom latex-to-svg-backend-warm-worker-ttl 300
+  "Seconds to retain an unused ready worker."
+  :type 'number :group 'latex-to-svg-backend-latex)
+
+(defun latex-to-svg-backend--latex-warm-fresh-p (snapshot)
+  (let* ((inputs (plist-get snapshot :inputs))
+         (binary (latex-to-svg-backend--latex-binary (plist-get snapshot :command))))
+    (and binary
+         (latex-to-svg-backend--format-fresh-p (plist-get snapshot :stamp) binary)
+         (seq-every-p
+          (lambda (key)
+            (let ((files (plist-get inputs key)))
+              (latex-to-svg-backend--same-file-stamps-p
+               files (mapcar (lambda (entry) (latex-to-svg-backend--preamble-file-stamp (car entry)))
+                             files))))
+          '(:package-files :macro-files)))))
+
+(defun latex-to-svg-backend--latex-warm-context (inputs toolchain)
+  (when (and (latex-to-svg-backend--warm-enabled-p) (eq 'latex (plist-get toolchain :engine)))
+    (let* ((program (plist-get toolchain :program))
+           (binary (and (latex-to-svg-backend--luatex-p program) (latex-to-svg-backend--latex-binary program))))
+      (when binary
+        (latex-to-svg-backend--warm-pool-for
+         (list :command (copy-sequence (latex-to-svg-backend--tex-command program))
+               :inputs (list :preamble (plist-get inputs :preamble)
+                             :macros (plist-get inputs :macros)
+                             :package-files (plist-get inputs :package-files)
+                             :macro-files (plist-get inputs :macro-files))
+               :stamp (latex-to-svg-backend--toolchain-stamp binary nil)
+               :environment latex-to-svg-backend--latex-environment
+               :exec-path (copy-sequence exec-path)
+               :env (copy-sequence process-environment)
+               :root (expand-file-name (latex-to-svg-backend--cache-dir-name))
+               :fresh #'latex-to-svg-backend--latex-warm-fresh-p))))))
 
 (defun latex-to-svg-backend--latex-body (toolchain latex)
   (concat (plist-get toolchain :prefix) latex "\n"

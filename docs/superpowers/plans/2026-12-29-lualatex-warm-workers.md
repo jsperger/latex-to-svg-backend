@@ -223,34 +223,34 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 **Files** — Modify `latex-to-svg-backend-warm.el`,
 `latex-to-svg-backend-latex.el` and offline tests.
 
-- [ ] Add `warm-pool-context`, `warm-pool-lru` and `warm-pool-reset`.
+- [x] Add `warm-pool-context`, `warm-pool-lru` and `warm-pool-reset`.
   Share equal snapshots across two buffers, kill one buffer and change
   argv, binary, package file, macro file, environment and cache root
   independently. Assert each changed input prevents reuse. Assert a
   texres toolchain gets no dispatch callbacks.
-- [ ] Implement `--latex-warm-context (inputs toolchain)` returning nil
+- [x] Implement `--latex-warm-context (inputs toolchain)` returning nil
   or a snapshot per spec. Use `--toolchain-stamp binary nil` and compare
   declared file stamps separately. Check before refill, claim and
   delayed delivery. Test an edit to a declared file during warm-up.
   Define the five customization options in the LaTeX group: target,
   global maximum, startup timeout, claim timeout and TTL.
-- [ ] Add `warm-pool-refill`. Assert one refill after the pool's first
+- [x] Add `warm-pool-refill`. Assert one refill after the pool's first
   stored SVG, after each delivery (formula stored, failed, cancelled) and
   after a cold start in a proven pool. Assert none from an unproven pool, a
   returned worker, a preemption or an eviction. Assert that a refill starts
   while a request runs, and not while one is queued.
-- [ ] Implement `--warm-dispatch (context)` returning task 3's callbacks,
+- [x] Implement `--warm-dispatch (context)` returning task 3's callbacks,
   `--warm-prove (context)`, `--warm-want (pool)` recording one opportunity
   and `--warm-refill ()` draining newest first via the refill hook. Count
   every undelivered worker toward both limits and reserve them before spawn.
   Do not evict a warming worker to admit a refill.
-- [ ] Add `warm-pool-overdue`. Keep each pool's last warm-up time and last
+- [x] Add `warm-pool-overdue`. Keep each pool's last warm-up time and last
   cold TeX time. Implement `--warm-limit (pool)` as the larger of the claim
   timeout and twice the warm-up time, else twice the TeX time, capped by the
   startup timeout and counted from the worker's start. Assert that a pool
   with a 4 s warm-up still gives its worker to a request, and that an
   overdue one is refused until ready.
-- [ ] Add `--warm-reset (&optional preamble)` to both format commands.
+- [x] Add `--warm-reset (&optional preamble)` to both format commands.
   Invalidate generations before process deletion. Cancel speculative
   timers and retire unclaimed workers. Preserve the original absolute
   startup and claim deadlines of active requests. Trim on option changes.
