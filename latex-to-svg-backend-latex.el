@@ -982,8 +982,10 @@ otherwise, so `latex-to-svg-backend--latex-formula-error' finds its
 column.  They change only the log's formatting, so they are not part of
 the cache key.  texres reads them from version 0.7.9 on.")
 
-(defun latex-to-svg-backend--latex-formula-error (dir latex offset)
+(defun latex-to-svg-backend--latex-formula-error (dir latex offset &optional body-file)
   "Return the error LaTeX stopped on in the input, as a plist, or nil.
+With BODY-FILE, parse file-line errors and give coordinates only
+for that exact relative path.
 Nil when the log in scratch DIR shows no rejected input.  The input is
 rejected when `equation.log' has a `! ' error line, such as \"! Undefined
 control sequence.\" or \"! LaTeX Error: File `siunitx.sty' not found.\":
@@ -1008,33 +1010,37 @@ counted."
         (let ((coding-system-for-read 'raw-text))
           (insert-file-contents log))
         (goto-char (point-min))
-        (when (and (re-search-forward "^! \\(.*\\)$" nil t)
-                   (not (string-prefix-p "I can't write on file"
-                                         (match-string 1))))
-          (let ((message (match-string 1))
-                ;; With `-halt-on-error' the next `! ' line is TeX's
-                ;; "==> Fatal error occurred".
-                (end (save-excursion
-                       (if (re-search-forward "^! " nil t)
-                           (match-beginning 0)
-                         (point-max))))
-                (line nil)
-                (column nil))
-            (forward-line 1)
-            (while (looking-at "[ \t]+\\([^ \t\n].*\\)$")
-              (setq message (concat message " " (match-string 1)))
-              (forward-line 1))
-            (when (re-search-forward "^l\\.\\([0-9]+\\) \\(.*\\)$" end t)
-              (let ((n (- (string-to-number (match-string 1)) offset))
-                    (before (match-string 2)))
-                (when (<= 1 n (1+ (seq-count (lambda (c) (eq c ?\n)) latex)))
-                  (setq line n
-                        column (unless (string-prefix-p "..." before)
-                                 (length (decode-coding-string
-                                          before 'utf-8)))))))
-            (list :message (string-trim (decode-coding-string message 'utf-8))
-                  :line line
-                  :column column)))))))
+        (let ((pattern (if body-file
+                           "^\\(?:! \\|\\(.+\\.[[:alnum:]_-]+\\):\\([0-9]+\\): \\)\\(.*\\)$"
+                         "^! \\(.*\\)$")))
+          (when (and (re-search-forward pattern nil t)
+                     (not (string-prefix-p "I can't write on file"
+                                           (match-string (if body-file 3 1)))))
+            (let* ((message (match-string (if body-file 3 1)))
+                   (source (and body-file (equal body-file (match-string 1))
+                                (string-to-number (match-string 2))))
+                   (count (1+ (seq-count (lambda (c) (eq c ?\n)) latex)))
+                   (line (and source (<= 1 (- source offset) count) (- source offset)))
+                   column
+                   (end (save-excursion
+                          (if (re-search-forward pattern nil t)
+                              (match-beginning 0)
+                            (point-max)))))
+              (forward-line 1)
+              (while (looking-at "[ \t]+\\([^ \t\n].*\\)$")
+                (setq message (concat message " " (match-string 1)))
+                (forward-line 1))
+              (when (re-search-forward "^l\\.\\([0-9]+\\) \\(.*\\)$" end t)
+                (let ((n (- (string-to-number (match-string 1)) offset))
+                      (before (match-string 2)))
+                  (when (if body-file (and line (= n line)) (<= 1 n count))
+                    (setq line n
+                          column (unless (string-prefix-p "..." before)
+                                   (length (decode-coding-string
+                                            before 'utf-8)))))))
+              (list :message (string-trim (decode-coding-string message 'utf-8))
+                    :line line
+                    :column column))))))))
 
 (defconst latex-to-svg-backend--latex-baseline-mark
   (concat "\\ifhmode\\ifnum\\prevgraf=0 \\special{dvisvgm:raw "
@@ -1177,6 +1183,8 @@ The effective deadline scales with observed preamble load times."
                :exec-path (copy-sequence exec-path)
                :env (copy-sequence process-environment)
                :root (expand-file-name (latex-to-svg-backend--cache-dir-name))
+               :fault (lambda (w)
+                        (latex-to-svg-backend--latex-formula-error (latex-to-svg-backend--ww-dir w) "" 0 (latex-to-svg-backend--ww-body w)))
                :fresh #'latex-to-svg-backend--latex-warm-fresh-p))))))
 
 (defun latex-to-svg-backend--latex-body (toolchain latex)
@@ -1352,7 +1360,7 @@ A theme change therefore re-tints from cache without recompiling."
                        (latex-to-svg-backend--notify-pending key))
                    (let ((fault (and (eq (car exit) 'latex)
                                      (latex-to-svg-backend--latex-formula-error
-                                      dir latex offset))))
+                                      dir latex offset (and worker (latex-to-svg-backend--ww-body worker))))))
                      (latex-to-svg-backend--compile-failed
                       key latex dir
                       (latex-to-svg-backend--process-output output-buffer)

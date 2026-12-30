@@ -331,9 +331,16 @@
     (when owned (remhash key latex-to-svg-backend--processes))
     (unless (or (eq state 'ready) (eq reason 'stale)
                 (and key (not owned)) (not (latex-to-svg-backend--warm-live-p pool)))
-      (latex-to-svg-backend--warm-retry pool (if (eq state 'sending)
-                                                 (cl-incf (latex-to-svg-backend--pool-sends pool))
-                                               (cl-incf (latex-to-svg-backend--pool-starts pool))) w))
+      (latex-to-svg-backend--warm-retry pool
+               (cond
+                ((eq state 'sending) (cl-incf (latex-to-svg-backend--pool-sends pool)))
+                ((and (eq reason 'exit) (latex-to-svg-backend--ww-scan w)
+                      (eq (process-status (latex-to-svg-backend--ww-process w)) 'exit)
+                      (not (zerop (process-exit-status (latex-to-svg-backend--ww-process w))))
+                      (ignore-errors (funcall (plist-get (latex-to-svg-backend--pool-snapshot pool) :fault) w)))
+                 3)
+                (t (cl-incf (latex-to-svg-backend--pool-starts pool))))
+               w))
     (latex-to-svg-backend--warm-discard w reason)
     (if owned (latex-to-svg-backend--warm-fallback key cold reason) (latex-to-svg-backend--fill-slots))))
 

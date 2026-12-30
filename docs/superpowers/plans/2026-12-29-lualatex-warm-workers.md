@@ -335,13 +335,13 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
 
 **Files** — Modify `latex-to-svg-backend-latex.el` and both test files.
 
-- [ ] Add `warm-errors-source` with log fixtures from `-file-line-error`
+- [x] Add `warm-errors-source` with log fixtures from `-file-line-error`
   runs: an error in LATEX, in a nested file, in the generated main file with a line
   number that would fit the formula, in the marks after it, a LaTeX error
   over several lines, "I can't write on file" with a location, truncated
   text and a multiline Unicode formula. Check message, line and column
   independently, and that MESSAGE holds no file name.
-- [ ] Extend `--latex-formula-error (dir latex offset &optional body-file)`.
+- [x] Extend `--latex-formula-error (dir latex offset &optional body-file)`.
   Pass the saved `./l2s-body-ID.tex` as BODY-FILE. Match that path exactly
   for coordinates. Test a different ID and the same basename elsewhere.
   With BODY-FILE accept `FILE:LINE: ` as well as `! ` and follow the rules
@@ -349,20 +349,20 @@ emacs -Q -batch -L . -L dev -l ert -l tests/latex-to-svg-backend-warm-integratio
   is. Use the same form to classify a worker whose preamble fails before
   the marker. Until this task lands, task 5's formula-fault test feeds a `! `
   log. Run `warm-errors` and existing parser tests.
-- [ ] Add `warm-corpus-base` and `warm-corpus-plex` using fresh cold and
+- [x] Add `warm-corpus-base` and `warm-corpus-plex` using fresh cold and
   warm caches, one job and distinct formulas. Seed the pool separately
   and assert actual ready claims. Cover every fixture in the spec, `ngerman`
   and an unclosed `align` included.
   Strip only generator comments. Compare SVG content, marks, dimensions,
   paths, metadata and diagnostics, "on input line N" without its number.
   Verify the cached result on re-query.
-- [ ] Add `warm-corpus-inputs`. Put a valid but visibly different file
+- [x] Add `warm-corpus-inputs`. Put a valid but visibly different file
   with the generated body's basename in a directory first on `TEXINPUTS`.
   Set the search path before spawn and create the decoy before delivery.
   Separately render `\input{body.tex}` with a project `body.tex` on
   `\input@path`. Require actual ready claims, matching cold SVGs and
   correct cached results for both cases.
-- [ ] Run the task 1 integration command with selector `warm-`. Require
+- [x] Run the task 1 integration command with selector `warm-`. Require
   both corpora for enabling by default. Record skips and fix differences
   before release. Confirm no live test processes after teardown.
 

@@ -4995,6 +4995,38 @@ OUTPUT dump.fmt\n" root base sty outside)))
       (advance 60)
       (should-not (or latex-to-svg-backend--warm-workers latex-to-svg-backend--running latex-to-svg-backend--warm-pools)))))
 
+
+
+(ert-deftest warm-errors-source ()
+  (latex-to-svg-backend-tests--with-workers
+   (let ((body "./l2s-body-abc.tex"))
+     (dolist (row '(("./l2s-body-abc.tex:3: Bad\nl.3 é\\bad" "Bad" 2 5)
+                    ("./l2s-body-abc.tex:3: Bad\nl.2 foo" "Bad" 2 nil)
+                    ("./l2s-body-abc.tex:2: Bad\nl.2 ...foo" "Bad" 1 nil)
+                    ("./l2s-body-abc.tex:4: Bad\nl.4 foo" "Bad" nil nil)
+                    ("./nest.tex:2: Bad\nl.2 x" "Bad" nil nil)
+                    ("./l2s-worker-abc.tex:2: Bad\nl.2 x" "Bad" nil nil)
+                    ("./l2s-body-def.tex:2: Bad\nl.2 x" "Bad" nil nil)
+                    ("proj/l2s-body-abc.tex:2: Bad\nl.2 x" "Bad" nil nil)
+                    ("! Bad\nl.2 x" "Bad" nil nil)
+                    ("./l2s-body-abc.tex:2: LaTeX Error: one\n   two\nl.2 x"
+                     "LaTeX Error: one two" 1 1)
+                    ("./l2s-body-abc.tex:2: I can't write on file" nil nil nil)))
+       (latex-to-svg-backend--warm-write (expand-file-name "equation.log" l2s-test-cache-dir) (car row))
+       (let ((fault (latex-to-svg-backend--latex-formula-error l2s-test-cache-dir "x\né\\bad" 1 body)))
+         (should (equal (cdr row) (mapcar (lambda (k) (plist-get fault k))
+                                          '(:message :line :column)))))))))
+
+(ert-deftest warm-errors-startup ()
+  (dolist (bad '(t nil))
+    (latex-to-svg-backend-tests--seeded
+     (latex-to-svg-backend--warm-write (expand-file-name "equation.log" dir)
+                                       (concat (latex-to-svg-backend--ww-main w) ":2: " (if bad "Undefined control sequence."
+                                                                                          "I can't write on file.")))
+     (latex-to-svg-backend-tests--finish-fake-process proc 1)
+     (should (eq bad (latex-to-svg-backend--pool-disabled pool)))
+     (should (eq bad (null (latex-to-svg-backend--pool-retry pool)))))))
+
 (provide 'latex-to-svg-backend-tests)
 
 ;;; latex-to-svg-backend-tests.el ends here
